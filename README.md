@@ -10,8 +10,25 @@
 📌 **TODO**
 - [ ] inference script for testing datasets
 
-<br>
+## ONNX model export (static reference images only !)
 
+- put reference images in ref_images_folder path and export (vae decoder, vae encoder, unet model)
+
+```bash
+python export_all_onnx.py \
+    --model_config_path configs/refldm.yaml \
+    --model_ckpt_path ckpts/refldm.ckpt \
+    --vae_ckpt_path ckpts/vqgan.ckpt \
+    --image_size 512 \
+    --opset_version 14 \
+    --dynamic_batch \
+    --output_path_vae_encoder models_onnx/ref_ldm_vae_encoder.onnx \
+    --output_path_vae_decoder models_onnx/ref_ldm_vae_decoder.onnx \
+    --output_path_unet models_onnx/ref_ldm_unet_refs_reference1.onnx \
+    --num_refs_for_export 1 \
+    --ref_images_folder path/to/your/reference_images_folder
+```
+<br>
 
 ## ReF-LDM Model
 
