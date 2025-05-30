@@ -10,7 +10,20 @@
 📌 **TODO**
 - [ ] inference script for testing datasets
 
+
 ## ONNX model export (static reference images only !)
+
+### Portable GUI ONNX Model Exporter (windows)
+
+Build with: `pyinstaller ONNXExporter.spec`
+
+- https://github.com/Glat0s/ref-ldm-onnx/releases/tag/v0.0.1
+
+## python - Exporter GUI
+
+`python onnx_exporter_gui.py`
+
+### python cli
 
 - put reference images in ref_images_folder path and export (vae decoder, vae encoder, unet model)
 
