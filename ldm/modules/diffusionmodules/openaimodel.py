@@ -420,7 +420,6 @@ def count_flops_attn(model, _x, y):
     matmul_ops = 2 * b * (num_spatial ** 2) * c
     model.total_ops += th.DoubleTensor([matmul_ops])
 
-
 class QKVAttentionLegacy(nn.Module):
     """
     A module which performs QKV attention. Matches legacy QKVAttention + input/ouput heads shaping
@@ -429,38 +428,113 @@ class QKVAttentionLegacy(nn.Module):
     def __init__(self, n_heads):
         super().__init__()
         self.n_heads = n_heads
+        self.register_buffer('baked_k', None, persistent=False)
+        self.register_buffer('baked_v', None, persistent=False)
+
+    def bake_kv(self, k_tensor_list: list, v_tensor_list: list):
+        if not k_tensor_list or not v_tensor_list:
+            if hasattr(self, 'baked_k'): del self.baked_k
+            if hasattr(self, 'baked_v'): del self.baked_v
+
+            self.register_buffer('baked_k', None, persistent=False)
+            self.register_buffer('baked_v', None, persistent=False)
+            # print(f"Layer {id(self)} ({self._get_name()}): No K/V provided for baking, will be None.")
+            return
+
+        # k_tensor_list contains tensors of shape [self.n_heads, ch_per_head, length_one_ref]
+        # Concatenate along the sequence length dimension (dim=-1)
+        concatenated_k = th.cat(k_tensor_list, dim=-1).detach().clone()
+        concatenated_v = th.cat(v_tensor_list, dim=-1).detach().clone()
+
+        print(f"Baking layer {id(self)} ({self._get_name()}). Num refs: {len(k_tensor_list)}")
+        if k_tensor_list:
+            print(f"  Shape of first K tensor: {k_tensor_list[0].shape}")
+            print(f"  Shape of concatenated_k: {concatenated_k.shape}")
+            # For a small layer/test, you could even print some values
+            print(f"  Concatenated K (sum): {concatenated_k.sum()}")
+
+        self.register_buffer('baked_k', concatenated_k, persistent=True)
+        self.register_buffer('baked_v', concatenated_v, persistent=True)
+        # print(f"Baked K/V for layer {id(self)} ({self._get_name()}) with K_shape: {self.baked_k.shape}, V_shape: {self.baked_v.shape}")
+
 
     def forward(self, qkv):
         """
         Apply QKV attention.
-        :param qkv: an [N x (H * 3 * C) x T] tensor of Qs, Ks, and Vs.
-        :return: an [N x (H * C) x T] tensor after attention.
+        :param qkv: an [N_actual_batch x (channels_att_block * 3) x T_spatial_len] tensor of Qs, Ks, and Vs.
+        :return: an [N_actual_batch x (channels_att_block) x T_spatial_len] tensor after attention.
         """
-        bs, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0
-        ch = width // (3 * self.n_heads)
-        q, k, v = qkv.reshape(bs * self.n_heads, ch * 3, length).split(ch, dim=1)
-        scale = 1 / math.sqrt(math.sqrt(ch))
+        actual_batch_size, width, length = qkv.shape
+        assert width % (3 * self.n_heads) == 0, f"width {width} not divisible by {3 * self.n_heads}"
+        ch_per_head = width // (3 * self.n_heads) # This is channels_att_block // self.n_heads
+        
+        # Reshape qkv to [actual_batch_size * self.n_heads, ch_per_head * 3, length]
+        # Then split into q_input, k_input, v_input, each with shape [actual_batch_size * self.n_heads, ch_per_head, length]
+        q_input, k_input, v_input = qkv.reshape(
+            actual_batch_size * self.n_heads, ch_per_head * 3, length
+        ).split(ch_per_head, dim=1)
+        
+        scale = 1 / math.sqrt(math.sqrt(ch_per_head))
 
-        if cache_kv.mode == 'save':
-            cache_kv.k[id(self)].append(k)
-            cache_kv.v[id(self)].append(v)
-        elif cache_kv.mode == 'use':
-            kc_lst = cache_kv.k[id(self)]
-            vc_lst = cache_kv.v[id(self)]
-            k = th.cat([k] + kc_lst, -1)
-            v = th.cat([v] + vc_lst, -1)
+        final_k, final_v = k_input, v_input
+
+        if hasattr(self, 'baked_k') and self.baked_k is not None and \
+           hasattr(self, 'baked_v') and self.baked_v is not None:
+            
+            # self.baked_k shape: (self.n_heads, ch_per_head, total_ref_length)
+            # k_input shape: (actual_batch_size * self.n_heads, ch_per_head, current_input_length)
+            
+            # Repeat baked tensors 'actual_batch_size' times.
+            # baked_k is (H_layer, C_h, L_ref). We need (B_actual * H_layer, C_h, L_ref).
+            # Since k_input's first dim is B_actual * H_layer, and baked_k's first dim is H_layer,
+            # we repeat baked_k B_actual times.
+            ref_k_expanded = self.baked_k.repeat(actual_batch_size, 1, 1)
+            ref_v_expanded = self.baked_v.repeat(actual_batch_size, 1, 1)
+            
+            final_k = th.cat([k_input, ref_k_expanded], dim=-1)
+            final_v = th.cat([v_input, ref_v_expanded], dim=-1)
+
+        elif hasattr(cache_kv, 'mode') and cache_kv.mode is not None:
+            if cache_kv.mode == 'save':
+                # k_input/v_input here are from ref features, actual_batch_size is 1.
+                # Shape of k_input: [1 * self.n_heads, ch_per_head, length_one_ref]
+                if id(self) not in cache_kv.k: cache_kv.k[id(self)] = []
+                if id(self) not in cache_kv.v: cache_kv.v[id(self)] = []
+                cache_kv.k[id(self)].append(k_input) 
+                cache_kv.v[id(self)].append(v_input)
+                # For 'save' pass, attention output uses only current ref features (self-attention on ref)
+            
+            elif cache_kv.mode == 'use':
+                if id(self) not in cache_kv.k or not cache_kv.k[id(self)]:
+                    pass 
+                else:
+                    # Cached K/V tensors are each [self.n_heads, ch_per_head, length_one_ref_feature_map]
+                    # (because they were saved when actual_batch_size was 1)
+                    processed_cached_k_list = [
+                        k_ref_single_batch.repeat(actual_batch_size, 1, 1)
+                        for k_ref_single_batch in cache_kv.k[id(self)]
+                    ]
+                    processed_cached_v_list = [
+                        v_ref_single_batch.repeat(actual_batch_size, 1, 1)
+                        for v_ref_single_batch in cache_kv.v[id(self)]
+                    ]
+                    
+                    final_k = th.cat([k_input] + processed_cached_k_list, dim=-1)
+                    final_v = th.cat([v_input] + processed_cached_v_list, dim=-1)
+        else:
+            pass # Fallback: self-attention only
+
         weight = th.einsum(
-            "bct,bcs->bts", q * scale, k * scale
-        )  # More stable with f16 than dividing afterwards
+            "bct,bcs->bts", q_input * scale, final_k * scale
+        )
         weight = th.softmax(weight.float(), dim=-1).type(weight.dtype)
-        a = th.einsum("bts,bcs->bct", weight, v)
-        return a.reshape(bs, -1, length)
+        a = th.einsum("bts,bcs->bct", weight, final_v)
+        # Reshape back to [actual_batch_size, channels_att_block, length]
+        return a.reshape(actual_batch_size, -1, length)
 
     @staticmethod
-    def count_flops(model, _x, y):
+    def count_flops(model, _x, y): # pragma: no cover
         return count_flops_attn(model, _x, y)
-
 
 class QKVAttention(nn.Module):
     """

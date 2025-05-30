@@ -3,3 +3,4 @@ dist/
 ckpts/
 build/
 src/clip
+onnx_models/
