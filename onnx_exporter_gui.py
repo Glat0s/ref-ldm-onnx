@@ -59,6 +59,7 @@ class OnnxExporterApp:
         self.output_folder = tk.StringVar()
         self.num_refs_to_bake = tk.StringVar(value=str(DEFAULT_NUM_REFS_FOR_EXPORT))
         self.dynamic_batch = tk.BooleanVar(value=True)
+        self.reference_kv_scale_factor = tk.IntVar(value=10) # Default value for the slider, now an integer
 
         # --- UI Elements ---
         main_frame = ttk.Frame(self.root, padding="10")
@@ -92,20 +93,36 @@ class OnnxExporterApp:
         self.dynamic_batch_check = ttk.Checkbutton(main_frame, text="Enable Dynamic Batch Size", variable=self.dynamic_batch)
         self.dynamic_batch_check.grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=5)
 
+        # Reference Amplification Slider
+        ttk.Label(main_frame, text="Reference Amplification (K,V Scale):").grid(row=5, column=0, sticky=tk.W, pady=2)
+        # Do not link 'variable' directly to prevent intermediate float truncation in IntVar.
+        # Manage updates through the 'command' callback.
+        self.ref_amp_slider = ttk.Scale(main_frame, from_=1, to=49999,
+                                        # variable=self.reference_kv_scale_factor, # Decoupled
+                                        orient=tk.HORIZONTAL, length=200,
+                                        command=self._on_ref_amp_slider_change)
+        self.ref_amp_slider.grid(row=5, column=1, sticky=(tk.W, tk.E), pady=2, padx=5)
+        self.ref_amp_slider.set(self.reference_kv_scale_factor.get()) # Initialize slider position
+        
+        self.ref_amp_entry = ttk.Entry(main_frame, textvariable=self.reference_kv_scale_factor, width=7)
+        self.ref_amp_entry.grid(row=5, column=2, sticky=tk.W, pady=2, padx=2) # Re-add this line
+        self.ref_amp_entry.bind("<Return>", self._on_ref_amp_entry_change)
+        self.ref_amp_entry.bind("<FocusOut>", self._on_ref_amp_entry_change)
+
         # Export Button
         self.export_button = ttk.Button(main_frame, text="Export ONNX Models", command=self.start_export)
-        self.export_button.grid(row=5, column=0, columnspan=3, pady=10)
+        self.export_button.grid(row=6, column=0, columnspan=3, pady=10)
 
         # Status/Log Area
-        ttk.Label(main_frame, text="Log:").grid(row=6, column=0, sticky=tk.W, pady=2)
+        ttk.Label(main_frame, text="Log:").grid(row=7, column=0, sticky=tk.W, pady=2)
         self.log_text = tk.Text(main_frame, height=15, width=80, wrap=tk.WORD)
-        self.log_text.grid(row=7, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
+        self.log_text.grid(row=8, column=0, columnspan=3, sticky=(tk.W, tk.E, tk.N, tk.S), pady=5)
         log_scrollbar = ttk.Scrollbar(main_frame, orient=tk.VERTICAL, command=self.log_text.yview)
-        log_scrollbar.grid(row=7, column=3, sticky=(tk.N, tk.S))
+        log_scrollbar.grid(row=8, column=3, sticky=(tk.N, tk.S))
         self.log_text.config(yscrollcommand=log_scrollbar.set)
 
         main_frame.columnconfigure(1, weight=1)
-        main_frame.rowconfigure(7, weight=1)
+        main_frame.rowconfigure(8, weight=1)
 
         # Redirect stdout
         self.stdout_redirector = StdoutRedirector(self.log_text)
@@ -125,6 +142,52 @@ class OnnxExporterApp:
         if folder:
             self.output_folder.set(folder)
 
+    def _on_ref_amp_slider_change(self, value_str):
+        """Called when the reference amplification slider is moved."""
+        # value_str is the float value from the slider as a string
+        try:
+            new_value_float = float(value_str)
+            new_value_int = round(new_value_float)
+
+            # Clamp to range
+            min_val, max_val = 1, 49999 # Match slider's from_/to_
+            if new_value_int < min_val: new_value_int = min_val
+            if new_value_int > max_val: new_value_int = max_val
+
+            # Update the IntVar (which updates the Entry) if it's different
+            if self.reference_kv_scale_factor.get() != new_value_int:
+                self.reference_kv_scale_factor.set(new_value_int)
+
+            # Explicitly set the slider's position to the rounded integer.
+            # This ensures the slider snaps and prevents re-triggering the command
+            # if it's already at the target integer value (when rounded).
+            current_slider_value_rounded = round(self.ref_amp_slider.get())
+            if current_slider_value_rounded != new_value_int:
+                 self.ref_amp_slider.set(new_value_int)
+        except ValueError:
+            current_int_val = self.reference_kv_scale_factor.get()
+            self.ref_amp_slider.set(current_int_val) # Sync slider to the current valid IntVar value
+
+    def _on_ref_amp_entry_change(self, event=None):
+        """Called when the reference amplification entry is changed and loses focus or Enter is pressed."""
+        try:
+            entry_val_str = self.ref_amp_entry.get()
+            new_value = int(entry_val_str)
+
+            if new_value < 1:
+                new_value = 1
+            elif new_value > 49999:
+                new_value = 49999
+            
+            self.reference_kv_scale_factor.set(new_value)
+            # Manually update the slider's position since 'variable' is not linked.
+            self.ref_amp_slider.set(new_value)
+        except ValueError:
+            # Invalid input (e.g., not an integer, or empty string), revert to the current valid value of the IntVar.
+            current_val = self.reference_kv_scale_factor.get()
+            self.reference_kv_scale_factor.set(current_val)
+            self.ref_amp_slider.set(current_val) # Also sync slider
+            
     def validate_inputs(self):
         if not self.ref_images_folder.get():
             messagebox.showerror("Error", "Please select a Reference Images Folder.")
@@ -212,6 +275,7 @@ class OnnxExporterApp:
         
         args.num_refs_for_export = int(self.num_refs_to_bake.get())
         args.ref_images_folder = self.ref_images_folder.get()
+        args.reference_kv_scale_factor = self.reference_kv_scale_factor.get()
 
         # Run export in a separate thread
         self.export_thread = threading.Thread(target=self.run_export_thread, args=(args,))
@@ -233,6 +297,7 @@ class OnnxExporterApp:
             self.log(f"VAE Encoder Output Path: {args.output_path_vae_encoder}")
             self.log(f"VAE Decoder Output Path: {args.output_path_vae_decoder}")
             self.log(f"Dynamic Batch: {args.dynamic_batch}")
+            self.log(f"Reference K,V Amplification: {args.reference_kv_scale_factor}")
             self.log("-" * 30)
             
             export_all_ref_ldm_to_onnx(args)

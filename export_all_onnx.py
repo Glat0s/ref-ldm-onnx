@@ -190,7 +190,7 @@ def verify_baked_kv_in_onnx(
 
 
 # --- Main Export Function ---
-def export_all_ref_ldm_to_onnx(args):
+def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     # ... (model loading as before) ...
     print("Loading ReF-LDM model configuration...")
     model_config_full = OmegaConf.load(args.model_config_path)
@@ -318,12 +318,20 @@ def export_all_ref_ldm_to_onnx(args):
         
         # Baking step
         print("Baking K,V cache into UNet attention layers for ONNX export...")
+
+        # Use the scale factor from args
+        print(f"INFO: Using Reference K,V Amplification (Scale Factor): {args.reference_kv_scale_factor}")
+
         for name, module in unet_model_to_export_and_verify.named_modules(): # Use the same UNet instance
             if isinstance(module, QKVAttentionLegacy):
                 k_list_for_layer = cache_kv_module.k.get(id(module), [])
                 v_list_for_layer = cache_kv_module.v.get(id(module), [])
                 if k_list_for_layer and v_list_for_layer:
-                    module.bake_kv(k_list_for_layer, v_list_for_layer)
+                    # Scale the K and V tensors before baking
+                    scaled_k_list = [k.clone().detach() * args.reference_kv_scale_factor for k in k_list_for_layer]
+                    scaled_v_list = [v.clone().detach() * args.reference_kv_scale_factor for v in v_list_for_layer]
+                    # print(f"  Scaling K/V for layer {name}. Original K sum (first ref): {k_list_for_layer[0].sum() if k_list_for_layer else 'N/A'}, Scaled K sum: {scaled_k_list[0].sum() if scaled_k_list else 'N/A'}")
+                    module.bake_kv(scaled_k_list, scaled_v_list)
                 else:
                     module.bake_kv([], [])
                     print(f"Warning: No K/V cache found globally for layer {name} (id: {id(module)}) during baking.")
@@ -396,6 +404,7 @@ if __name__ == "__main__":
     parser.add_argument('--output_path_unet', type=str, default='models_onnx/ref_ldm_unet_refs.onnx')
     parser.add_argument('--num_refs_for_export', type=int, default=1, help="Num real refs for K,V cache (0 to skip).")
     parser.add_argument('--ref_images_folder', type=str, default=None, help="Folder with ref images (req if num_refs > 0).")
+    parser.add_argument('--reference_kv_scale_factor', type=float, default=10.0, help="Factor to amplify/scale baked K,V from references.")
     cli_args = parser.parse_args()
 
     if not os.path.exists(cli_args.model_config_path): raise FileNotFoundError(f"Model config not found: {cli_args.model_config_path}")
