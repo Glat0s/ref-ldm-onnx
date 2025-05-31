@@ -320,20 +320,36 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         print("Baking K,V cache into UNet attention layers for ONNX export...")
 
         # Use the scale factor from args
-        print(f"INFO: Using Reference K,V Amplification (Scale Factor): {args.reference_kv_scale_factor}")
+        #print(f"INFO: Using Reference K,V Amplification (Scale Factor): {args.reference_kv_scale_factor}")
 
-        for name, module in unet_model_to_export_and_verify.named_modules(): # Use the same UNet instance
+
+        AVERAGE_BAKED_REFS = True # New flag
+        print(f"INFO: Using REFERENCE_KV_SCALE_FACTOR: {args.reference_kv_scale_factor}, AVERAGE_BAKED_REFS: {AVERAGE_BAKED_REFS}")
+
+        for name, module in unet_model_to_export_and_verify.named_modules():
             if isinstance(module, QKVAttentionLegacy):
                 k_list_for_layer = cache_kv_module.k.get(id(module), [])
                 v_list_for_layer = cache_kv_module.v.get(id(module), [])
+
                 if k_list_for_layer and v_list_for_layer:
-                    # Scale the K and V tensors before baking
-                    scaled_k_list = [k.clone().detach() * args.reference_kv_scale_factor for k in k_list_for_layer]
-                    scaled_v_list = [v.clone().detach() * args.reference_kv_scale_factor for v in v_list_for_layer]
-                    # print(f"  Scaling K/V for layer {name}. Original K sum (first ref): {k_list_for_layer[0].sum() if k_list_for_layer else 'N/A'}, Scaled K sum: {scaled_k_list[0].sum() if scaled_k_list else 'N/A'}")
-                    module.bake_kv(scaled_k_list, scaled_v_list)
+                    if AVERAGE_BAKED_REFS and len(k_list_for_layer) > 1:
+                        # Average across the different reference images for this layer
+                        stacked_k = torch.stack(k_list_for_layer, dim=0) # NumRefs, H, C_h, L_one_ref
+                        final_k_for_baking = torch.mean(stacked_k, dim=0) * args.reference_kv_scale_factor
+                        
+                        stacked_v = torch.stack(v_list_for_layer, dim=0)
+                        final_v_for_baking = torch.mean(stacked_v, dim=0) * args.reference_kv_scale_factor
+                        
+                        # bake_kv expects lists, so wrap the single averaged tensor in a list
+                        module.bake_kv([final_k_for_baking.detach().clone()], [final_v_for_baking.detach().clone()])
+                    else:
+                        # Original behavior (concatenate) or single ref
+                        scaled_k_list = [k.clone().detach() * args.reference_kv_scale_factor for k in k_list_for_layer]
+                        scaled_v_list = [v.clone().detach() * args.reference_kv_scale_factor for v in v_list_for_layer]
+                        module.bake_kv(scaled_k_list, scaled_v_list)
                 else:
                     module.bake_kv([], [])
+
                     print(f"Warning: No K/V cache found globally for layer {name} (id: {id(module)}) during baking.")
         print("Finished baking K,V into UNet.")
         cache_kv_module.clear_cache()
