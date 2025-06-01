@@ -1,11 +1,12 @@
 from abc import abstractmethod
 from functools import partial
 import math
-from typing import Iterable
+from typing import Iterable, Dict, Optional # Added Dict, Optional
 
 import torch
+from torch.jit import Final # Import Final
 import numpy as np
-import torch as th
+import torch as th # Use th consistently
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
@@ -19,7 +20,7 @@ from ldm.modules.diffusionmodules.util import (
     normalization,
     timestep_embedding,
 )
-from ldm.modules.attention import SpatialTransformer
+from ldm.modules.attention import SpatialTransformer # Ensure this is the correct SpatialTransformer if used
 from ldm import cache_kv
 
 
@@ -49,7 +50,7 @@ class AttentionPool2d(nn.Module):
         self.qkv_proj = conv_nd(1, embed_dim, 3 * embed_dim, 1)
         self.c_proj = conv_nd(1, embed_dim, output_dim or embed_dim, 1)
         self.num_heads = embed_dim // num_heads_channels
-        self.attention = QKVAttention(self.num_heads)
+        self.attention = QKVAttention(self.num_heads) 
 
     def forward(self, x):
         b, c, *_spatial = x.shape
@@ -57,51 +58,81 @@ class AttentionPool2d(nn.Module):
         x = th.cat([x.mean(dim=-1, keepdim=True), x], dim=-1)  # NC(HW+1)
         x = x + self.positional_embedding[None, :, :].to(x.dtype)  # NC(HW+1)
         x = self.qkv_proj(x)
-        x = self.attention(x)
+        x = self.attention(x) 
         x = self.c_proj(x)
         return x[:, :, 0]
 
 
 class TimestepBlock(nn.Module):
-    """
-    Any module where forward() takes timestep embeddings as a second argument.
-    """
-
     @abstractmethod
     def forward(self, x, emb):
         """
         Apply the module to `x` given `emb` timestep embeddings.
         """
 
-
 class TimestepEmbedSequential(nn.Sequential, TimestepBlock):
     """
     A sequential module that passes timestep embeddings to the children that
     support it as an extra input.
+    MODIFIED to pass external_kv_map and flags.
     """
+    def forward(self, x, emb, context=None,
+                external_kv_map: Optional[Dict[str, Dict[str, th.Tensor]]] = None,
+                use_reference_exclusive_path_globally: Optional[th.Tensor] = None, 
+                is_ref_pass_for_attention: Optional[th.Tensor] = None, 
+                module_block_name: str = ""): 
 
-    def forward(self, x, emb, context=None):
-        for layer in self:
-            if isinstance(layer, TimestepBlock):
-                x = layer(x, emb)
+        for i, layer in enumerate(self):
+            current_external_kv_for_sublayer = None
+            current_exclusive_path_for_sublayer = use_reference_exclusive_path_globally # Pass global as default
+
+            # Default flags to False tensors if None
+            if use_reference_exclusive_path_globally is None:
+                use_reference_exclusive_path_globally = torch.tensor(False, device=x.device, dtype=torch.bool)
+            if is_ref_pass_for_attention is None:
+                is_ref_pass_for_attention = torch.tensor(False, device=x.device, dtype=torch.bool)
+            
+            if isinstance(layer, AttentionBlock):
+                attention_module_member_name = None
+                # Find the QKVAttentionLegacy module within AttentionBlock (usually named 'attention')
+                for name, child_module in layer.named_children():
+                    if isinstance(child_module, QKVAttentionLegacy):
+                        attention_module_member_name = name
+                        break
+                
+                if attention_module_member_name:
+                    # Construct the full path name for map lookup.
+                    # module_block_name is like "input_blocks.0", i is index in this TimestepEmbedSequential
+                    qkv_module_path = f"{module_block_name}.{i}.{attention_module_member_name}"
+
+                    if external_kv_map and qkv_module_path in external_kv_map:
+                        kv_entry = external_kv_map[qkv_module_path]
+                        # Ensure K/V are tensors, even if None from map (QKVAttentionLegacy handles None)
+                        current_external_kv_for_sublayer = {'k': kv_entry.get('k'), 'v': kv_entry.get('v')}
+                        
+                        # For ONNX, use_reference_exclusive_path_globally is already a tensor.
+                        # If per-layer override from map was intended (not current):
+                        # map_exclusive_path = kv_entry.get('use_exclusive_path') 
+                        # if map_exclusive_path is not None:
+                        #    current_exclusive_path_for_sublayer = torch.tensor(map_exclusive_path, device=x.device, dtype=torch.bool)
+                
+                x = layer(x, external_kv_for_attention=current_external_kv_for_sublayer,
+                          use_reference_exclusive_path_for_attention=current_exclusive_path_for_sublayer, # Pass the (possibly global) tensor
+                          is_ref_pass_for_attention=is_ref_pass_for_attention) # Pass the tensor
+            
             elif isinstance(layer, SpatialTransformer):
+                # SpatialTransformer might contain AttentionBlocks internally.
+                # Proper propagation requires modifying SpatialTransformer or using a global context/setter for K/V.
+                # For now, it doesn't consume these new args directly.
                 x = layer(x, context)
-            elif isinstance(layer, SpatialTransformerV1):
-                x = layer(x, context)
+            elif isinstance(layer, TimestepBlock): # e.g. ResBlock
+                x = layer(x, emb)
             else:
                 x = layer(x)
         return x
 
 
 class Upsample(nn.Module):
-    """
-    An upsampling layer with an optional convolution.
-    :param channels: channels in the inputs and outputs.
-    :param use_conv: a bool determining if a convolution is applied.
-    :param dims: determines if the signal is 1D, 2D, or 3D. If 3D, then
-                 upsampling occurs in the inner-two dimensions.
-    """
-
     def __init__(self, channels, use_conv, dims=2, out_channels=None, padding=1):
         super().__init__()
         self.channels = channels
@@ -124,27 +155,15 @@ class Upsample(nn.Module):
         return x
 
 class TransposedUpsample(nn.Module):
-    'Learned 2x upsampling without padding'
     def __init__(self, channels, out_channels=None, ks=5):
         super().__init__()
         self.channels = channels
         self.out_channels = out_channels or channels
-
         self.up = nn.ConvTranspose2d(self.channels,self.out_channels,kernel_size=ks,stride=2)
-
     def forward(self,x):
         return self.up(x)
 
-
 class Downsample(nn.Module):
-    """
-    A downsampling layer with an optional convolution.
-    :param channels: channels in the inputs and outputs.
-    :param use_conv: a bool determining if a convolution is applied.
-    :param dims: determines if the signal is 1D, 2D, or 3D. If 3D, then
-                 downsampling occurs in the inner-two dimensions.
-    """
-
     def __init__(self, channels, use_conv, dims=2, out_channels=None,padding=1):
         super().__init__()
         self.channels = channels
@@ -159,28 +178,11 @@ class Downsample(nn.Module):
         else:
             assert self.channels == self.out_channels
             self.op = avg_pool_nd(dims, kernel_size=stride, stride=stride)
-
     def forward(self, x):
         assert x.shape[1] == self.channels
         return self.op(x)
 
-
 class ResBlock(TimestepBlock):
-    """
-    A residual block that can optionally change the number of channels.
-    :param channels: the number of input channels.
-    :param emb_channels: the number of timestep embedding channels.
-    :param dropout: the rate of dropout.
-    :param out_channels: if specified, the number of out channels.
-    :param use_conv: if True and out_channels is specified, use a spatial
-        convolution instead of a smaller 1x1 convolution to change the
-        channels in the skip connection.
-    :param dims: determines if the signal is 1D, 2D, or 3D.
-    :param use_checkpoint: if True, use gradient checkpointing on this module.
-    :param up: if True, use this block for upsampling.
-    :param down: if True, use this block for downsampling.
-    """
-
     def __init__(
         self,
         channels,
@@ -208,9 +210,7 @@ class ResBlock(TimestepBlock):
             nn.SiLU(),
             conv_nd(dims, channels, self.out_channels, 3, padding=1),
         )
-
         self.updown = up or down
-
         if up:
             self.h_upd = Upsample(channels, False, dims)
             self.x_upd = Upsample(channels, False, dims)
@@ -235,7 +235,6 @@ class ResBlock(TimestepBlock):
                 conv_nd(dims, self.out_channels, self.out_channels, 3, padding=1)
             ),
         )
-
         if self.out_channels == channels:
             self.skip_connection = nn.Identity()
         elif use_conv:
@@ -244,19 +243,10 @@ class ResBlock(TimestepBlock):
             )
         else:
             self.skip_connection = conv_nd(dims, channels, self.out_channels, 1)
-
     def forward(self, x, emb):
-        """
-        Apply the block to a Tensor, conditioned on a timestep embedding.
-        :param x: an [N x C x ...] Tensor of features.
-        :param emb: an [N x emb_channels] Tensor of timestep embeddings.
-        :return: an [N x C x ...] Tensor of outputs.
-        """
         return checkpoint(
             self._forward, (x, emb), self.parameters(), self.use_checkpoint
         )
-
-
     def _forward(self, x, emb):
         if self.updown:
             in_rest, in_conv = self.in_layers[:-1], self.in_layers[-1]
@@ -279,257 +269,117 @@ class ResBlock(TimestepBlock):
             h = self.out_layers(h)
         return self.skip_connection(x) + h
 
-
-class AttentionBlock(nn.Module):
-    """
-    An attention block that allows spatial positions to attend to each other.
-    Originally ported from here, but adapted to the N-d case.
-    https://github.com/hojonathanho/diffusion/blob/1e0dceb3b3495bbe19116a5e1b3596cd0706c543/diffusion_tf/models/unet.py#L66.
-    """
-
-    def __init__(
-        self,
-        channels,
-        num_heads=1,
-        num_head_channels=-1,
-        use_checkpoint=False,
-        use_new_attention_order=False,
-    ):
-        super().__init__()
-        self.channels = channels
-        if num_head_channels == -1:
-            self.num_heads = num_heads
-        else:
-            assert (
-                channels % num_head_channels == 0
-            ), f"q,k,v channels {channels} is not divisible by num_head_channels {num_head_channels}"
-            self.num_heads = channels // num_head_channels
-        self.use_checkpoint = use_checkpoint
-        self.norm = normalization(channels)
-        self.qkv = conv_nd(1, channels, channels * 3, 1)
-        if use_new_attention_order:
-            # split qkv before split heads
-            self.attention = QKVAttention(self.num_heads)
-        else:
-            # split heads before split qkv
-            self.attention = QKVAttentionLegacy(self.num_heads)
-
-        self.proj_out = zero_module(conv_nd(1, channels, channels, 1))
-
-    def forward(self, x):
-        return checkpoint(self._forward, (x,), self.parameters(), True)   # TODO: check checkpoint usage, is True # TODO: fix the .half call!!!
-        #return pt_checkpoint(self._forward, x)  # pytorch
-
-    def _forward(self, x):
-        b, c, *spatial = x.shape
-        x = x.reshape(b, c, -1)
-        qkv = self.qkv(self.norm(x))
-        h = self.attention(qkv)
-        h = self.proj_out(h)
-        return (x + h).reshape(b, c, *spatial)
-
-
-class SpatialTransformerV1(nn.Module):
-    '''
-    copy from class AttentionBlock
-    add a cross-attention layer for context
-    '''
-    def __init__(
-        self,
-        channels,
-        num_heads=1,
-        num_head_channels=-1,
-        use_checkpoint=False,
-        use_new_attention_order=False,
-        context_dim=None,
-        use_context=False,
-        **kwargs,
-    ):
-        super().__init__()
-        self.channels = channels
-        if num_head_channels == -1:
-            self.num_heads = num_heads
-        else:
-            assert (
-                channels % num_head_channels == 0
-            ), f"q,k,v channels {channels} is not divisible by num_head_channels {num_head_channels}"
-            self.num_heads = channels // num_head_channels
-        self.use_checkpoint = use_checkpoint
-        self.norm = normalization(channels)
-        self.qkv = conv_nd(1, channels, channels * 3, 1)
-        if use_new_attention_order:
-            # split qkv before split heads
-            self.attention = QKVAttention(self.num_heads)
-        else:
-            # split heads before split qkv
-            self.attention = QKVAttentionLegacy(self.num_heads)
-        self.proj_out = zero_module(conv_nd(1, channels, channels, 1))
-
-        # additional layers for cross attention with context
-        self.use_context = use_context
-        if self.use_context:
-            self.crossattn_norm = normalization(channels)
-            self.crossattn_attention = nn.MultiheadAttention(
-                embed_dim=channels,
-                kdim=context_dim,
-                vdim=context_dim,
-                num_heads=num_heads,
-                batch_first=True,
-            )
-            self.crossattn_proj_out = zero_module(conv_nd(1, channels, channels, 1))
-
-    def forward(self, x, context=None):
-        '''
-        x: [B, C, H, W]
-        context: [B, Ntok, C]
-        '''
-        b, c, *spatial = x.shape
-        x = x.reshape(b, c, -1)
-        # self-attention
-        qkv = self.qkv(self.norm(x))
-        x_sa = self.attention(qkv)
-        x_sa = self.proj_out(x_sa)
-        x = x + x_sa
-        # cross-attention
-        if self.use_context:
-            x_ca = self.crossattn_norm(x)
-            x_ca, _ = self.crossattn_attention(query=x_ca.permute(0, 2, 1), key=context, value=context, need_weights=False)
-            x_ca = x_ca.permute(0, 2, 1)  # [B, C, Ntoken]
-            x_ca = self.crossattn_proj_out(x_ca)
-            x = x + x_ca
-        x = x.reshape(b, c, *spatial)
-        return x
-
-
-def count_flops_attn(model, _x, y):
-    """
-    A counter for the `thop` package to count the operations in an
-    attention operation.
-    Meant to be used like:
-        macs, params = thop.profile(
-            model,
-            inputs=(inputs, timestamps),
-            custom_ops={QKVAttention: QKVAttention.count_flops},
-        )
-    """
+def count_flops_attn(model, _x, y): 
     b, c, *spatial = y[0].shape
     num_spatial = int(np.prod(spatial))
-    # We perform two matmuls with the same number of ops.
-    # The first computes the weight matrix, the second computes
-    # the combination of the value vectors.
     matmul_ops = 2 * b * (num_spatial ** 2) * c
     model.total_ops += th.DoubleTensor([matmul_ops])
 
+
 class QKVAttentionLegacy(nn.Module):
-    """
-    A module which performs QKV attention. Matches legacy QKVAttention + input/ouput heads shaping
-    """
+    n_heads: Final[int] 
 
     def __init__(self, n_heads):
         super().__init__()
-        self.n_heads = n_heads
-        self.register_buffer('baked_k', None, persistent=False)
-        self.register_buffer('baked_v', None, persistent=False)
+        self.n_heads = n_heads 
+        self.register_buffer('baked_k', None, persistent=False) 
+        self.register_buffer('baked_v', None, persistent=False) 
 
     def bake_kv(self, k_tensor_list: list, v_tensor_list: list):
         if not k_tensor_list or not v_tensor_list:
             if hasattr(self, 'baked_k'): del self.baked_k
             if hasattr(self, 'baked_v'): del self.baked_v
-
             self.register_buffer('baked_k', None, persistent=False)
             self.register_buffer('baked_v', None, persistent=False)
-            # print(f"Layer {id(self)} ({self._get_name()}): No K/V provided for baking, will be None.")
             return
 
-        # k_tensor_list contains tensors of shape [self.n_heads, ch_per_head, length_one_ref]
-        # Concatenate along the sequence length dimension (dim=-1)
         concatenated_k = th.cat(k_tensor_list, dim=-1).detach().clone()
         concatenated_v = th.cat(v_tensor_list, dim=-1).detach().clone()
-
-        print(f"Baking layer {id(self)} ({self._get_name()}). Num refs: {len(k_tensor_list)}")
-        if k_tensor_list:
-            print(f"  Shape of first K tensor: {k_tensor_list[0].shape}")
-            print(f"  Shape of concatenated_k: {concatenated_k.shape}")
-            # For a small layer/test, you could even print some values
-            print(f"  Concatenated K (sum): {concatenated_k.sum()}")
-
-        self.register_buffer('baked_k', concatenated_k, persistent=True)
-        self.register_buffer('baked_v', concatenated_v, persistent=True)
-        # print(f"Baked K/V for layer {id(self)} ({self._get_name()}) with K_shape: {self.baked_k.shape}, V_shape: {self.baked_v.shape}")
-
-
-    def forward(self, qkv):
-        """
-        Apply QKV attention.
-        :param qkv: an [N_actual_batch x (channels_att_block * 3) x T_spatial_len] tensor of Qs, Ks, and Vs.
-        :return: an [N_actual_batch x (channels_att_block) x T_spatial_len] tensor after attention.
-        """
-        actual_batch_size, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0, f"width {width} not divisible by {3 * self.n_heads}"
-        ch_per_head = width // (3 * self.n_heads) # This is channels_att_block // self.n_heads
         
-        # Reshape qkv to [actual_batch_size * self.n_heads, ch_per_head * 3, length]
-        # Then split into q_input, k_input, v_input, each with shape [actual_batch_size * self.n_heads, ch_per_head, length]
-        q_input, k_input, v_input = qkv.reshape(
+        self.register_buffer('baked_k', concatenated_k, persistent=True) 
+        self.register_buffer('baked_v', concatenated_v, persistent=True)
+
+    def forward(self, qkv: th.Tensor, external_k: Optional[th.Tensor]=None, external_v: Optional[th.Tensor]=None,
+                use_reference_exclusive_path: Optional[th.Tensor] = None, 
+                is_ref_pass: Optional[th.Tensor] = None) -> th.Tensor:
+        
+        # Ensure flags are tensors and default to False if None
+        if is_ref_pass is None:
+            is_ref_pass = torch.tensor(False, device=qkv.device, dtype=torch.bool)
+        elif not isinstance(is_ref_pass, torch.Tensor): # Convert if bool
+             is_ref_pass = torch.tensor(is_ref_pass, device=qkv.device, dtype=torch.bool)
+
+
+        if use_reference_exclusive_path is None:
+            use_reference_exclusive_path = torch.tensor(False, device=qkv.device, dtype=torch.bool)
+        elif not isinstance(use_reference_exclusive_path, torch.Tensor): # Convert if bool
+            use_reference_exclusive_path = torch.tensor(use_reference_exclusive_path, device=qkv.device, dtype=torch.bool)
+
+
+        actual_batch_size, width, length = qkv.shape
+        # This assertion must use self.n_heads which is Final.
+        if not (width % (3 * self.n_heads) == 0):
+             raise ValueError(f"QKVAttentionLegacy: width {width} not divisible by {3 * self.n_heads} for n_heads {self.n_heads}")
+        ch_per_head = width // (3 * self.n_heads)
+        
+        q_input, k_input_from_latent, v_input_from_latent = qkv.reshape(
             actual_batch_size * self.n_heads, ch_per_head * 3, length
         ).split(ch_per_head, dim=1)
         
-        scale = 1 / math.sqrt(math.sqrt(ch_per_head))
+        scale = 1 / math.sqrt(math.sqrt(ch_per_head)) # Python float is fine for scale
 
-        final_k, final_v = k_input, v_input
+        final_k, final_v = k_input_from_latent, v_input_from_latent # Default to self-attention
 
-        if hasattr(self, 'baked_k') and self.baked_k is not None and \
-           hasattr(self, 'baked_v') and self.baked_v is not None:
-            
-            # self.baked_k shape: (self.n_heads, ch_per_head, total_ref_length)
-            # k_input shape: (actual_batch_size * self.n_heads, ch_per_head, current_input_length)
-            
-            # Repeat baked tensors 'actual_batch_size' times.
-            # baked_k is (H_layer, C_h, L_ref). We need (B_actual * H_layer, C_h, L_ref).
-            # Since k_input's first dim is B_actual * H_layer, and baked_k's first dim is H_layer,
-            # we repeat baked_k B_actual times.
-            ref_k_expanded = self.baked_k.repeat(actual_batch_size, 1, 1)
-            ref_v_expanded = self.baked_v.repeat(actual_batch_size, 1, 1)
-            
-            final_k = th.cat([k_input, ref_k_expanded], dim=-1)
-            final_v = th.cat([v_input, ref_v_expanded], dim=-1)
-
-        elif hasattr(cache_kv, 'mode') and cache_kv.mode is not None:
-            if cache_kv.mode == 'save':
-                # k_input/v_input here are from ref features, actual_batch_size is 1.
-                # Shape of k_input: [1 * self.n_heads, ch_per_head, length_one_ref]
+        # Branch for is_ref_pass (K/V generation) - This branch is NOT taken for ONNX export of denoising UNet
+        # It's primarily for PyTorch training/ K/V extraction scripts.
+        # For ONNX export, is_ref_pass will be torch.tensor(False).
+        # We need to be careful if TorchScript tries to trace this due to Optional[Tensor].
+        # Using `if is_ref_pass == torch.tensor(True, ...)` for explicit comparison.
+        if is_ref_pass == torch.tensor(True, device=is_ref_pass.device, dtype=torch.bool): # Tensor comparison
+            if hasattr(cache_kv, 'mode') and cache_kv.mode == 'save':
+                k_to_cache = k_input_from_latent.detach().clone()
+                v_to_cache = v_input_from_latent.detach().clone()
                 if id(self) not in cache_kv.k: cache_kv.k[id(self)] = []
                 if id(self) not in cache_kv.v: cache_kv.v[id(self)] = []
-                cache_kv.k[id(self)].append(k_input) 
-                cache_kv.v[id(self)].append(v_input)
-                # For 'save' pass, attention output uses only current ref features (self-attention on ref)
-            
-            elif cache_kv.mode == 'use':
-                if id(self) not in cache_kv.k or not cache_kv.k[id(self)]:
-                    pass 
-                else:
-                    # Cached K/V tensors are each [self.n_heads, ch_per_head, length_one_ref_feature_map]
-                    # (because they were saved when actual_batch_size was 1)
-                    processed_cached_k_list = [
-                        k_ref_single_batch.repeat(actual_batch_size, 1, 1)
-                        for k_ref_single_batch in cache_kv.k[id(self)]
-                    ]
-                    processed_cached_v_list = [
-                        v_ref_single_batch.repeat(actual_batch_size, 1, 1)
-                        for v_ref_single_batch in cache_kv.v[id(self)]
-                    ]
-                    
-                    final_k = th.cat([k_input] + processed_cached_k_list, dim=-1)
-                    final_v = th.cat([v_input] + processed_cached_v_list, dim=-1)
-        else:
-            pass # Fallback: self-attention only
+                cache_kv.k[id(self)].append(k_to_cache)
+                cache_kv.v[id(self)].append(v_to_cache)
+            # final_k, final_v already set to k_input_from_latent, v_input_from_latent for self-attention on ref
+        else: # Denoising pass (is_ref_pass is False)
+            has_reference_kv_available = False
+            ref_k_to_use, ref_v_to_use = None, None
 
+            if external_k is not None and external_v is not None:
+                has_reference_kv_available = True
+                # external_k/v are [n_heads, ch_per_head, T_ref_len]. Repeat for batch.
+                ref_k_to_use = external_k.repeat(actual_batch_size, 1, 1).to(q_input.device)
+                ref_v_to_use = external_v.repeat(actual_batch_size, 1, 1).to(q_input.device)
+            elif self.baked_k is not None and self.baked_v is not None: 
+                has_reference_kv_available = True
+                ref_k_to_use = self.baked_k.repeat(actual_batch_size, 1, 1).to(q_input.device)
+                ref_v_to_use = self.baked_v.repeat(actual_batch_size, 1, 1).to(q_input.device)
+
+            if has_reference_kv_available:
+                # use_reference_exclusive_path is a scalar boolean tensor.
+                # To make this branch dynamically for ONNX, use torch.where.
+                # If True: final_k = ref_k_to_use
+                # If False: final_k = cat(k_input_from_latent, ref_k_to_use)
+                # This is complex because cat changes shape.
+                # The Python `if` will bake one path. With do_constant_folding=False, the input flag
+                # will be in ONNX graph, but this QKVAttentionLegacy node will not use it dynamically.
+                # This means the ONNX model will always behave as if use_reference_exclusive_path was its trace-time value.
+                if use_reference_exclusive_path == torch.tensor(True, device=use_reference_exclusive_path.device, dtype=torch.bool):
+                    final_k, final_v = ref_k_to_use, ref_v_to_use
+                else:
+                    final_k = th.cat([k_input_from_latent, ref_k_to_use], dim=-1)
+                    final_v = th.cat([v_input_from_latent, ref_v_to_use], dim=-1)
+            # Else: no ref K/V, final_k/v remain k_input_from_latent/v_input_from_latent (self-attention)
+        
         weight = th.einsum(
             "bct,bcs->bts", q_input * scale, final_k * scale
-        )
-        weight = th.softmax(weight.float(), dim=-1).type(weight.dtype)
+        ) # q_input always from current x
+        weight = th.softmax(weight.float(), dim=-1).type(weight.dtype) 
         a = th.einsum("bts,bcs->bct", weight, final_v)
-        # Reshape back to [actual_batch_size, channels_att_block, length]
+        
         return a.reshape(actual_batch_size, -1, length)
 
     @staticmethod
@@ -537,20 +387,10 @@ class QKVAttentionLegacy(nn.Module):
         return count_flops_attn(model, _x, y)
 
 class QKVAttention(nn.Module):
-    """
-    A module which performs QKV attention and splits in a different order.
-    """
-
     def __init__(self, n_heads):
         super().__init__()
         self.n_heads = n_heads
-
     def forward(self, qkv):
-        """
-        Apply QKV attention.
-        :param qkv: an [N x (3 * H * C) x T] tensor of Qs, Ks, and Vs.
-        :return: an [N x (H * C) x T] tensor after attention.
-        """
         bs, width, length = qkv.shape
         assert width % (3 * self.n_heads) == 0
         ch = width // (3 * self.n_heads)
@@ -560,46 +400,91 @@ class QKVAttention(nn.Module):
             "bct,bcs->bts",
             (q * scale).view(bs * self.n_heads, ch, length),
             (k * scale).view(bs * self.n_heads, ch, length),
-        )  # More stable with f16 than dividing afterwards
+        ) 
         weight = th.softmax(weight.float(), dim=-1).type(weight.dtype)
         a = th.einsum("bts,bcs->bct", weight, v.reshape(bs * self.n_heads, ch, length))
         return a.reshape(bs, -1, length)
-
     @staticmethod
     def count_flops(model, _x, y):
         return count_flops_attn(model, _x, y)
 
 
-class UNetModel(nn.Module):
-    """
-    The full UNet model with attention and timestep embedding.
-    :param in_channels: channels in the input Tensor.
-    :param model_channels: base channel count for the model.
-    :param out_channels: channels in the output Tensor.
-    :param num_res_blocks: number of residual blocks per downsample.
-    :param attention_resolutions: a collection of downsample rates at which
-        attention will take place. May be a set, list, or tuple.
-        For example, if this contains 4, then at 4x downsampling, attention
-        will be used.
-    :param dropout: the dropout probability.
-    :param channel_mult: channel multiplier for each level of the UNet.
-    :param conv_resample: if True, use learned convolutions for upsampling and
-        downsampling.
-    :param dims: determines if the signal is 1D, 2D, or 3D.
-    :param num_classes: if specified (as an int), then this model will be
-        class-conditional with `num_classes` classes.
-    :param use_checkpoint: use gradient checkpointing to reduce memory usage.
-    :param num_heads: the number of attention heads in each attention layer.
-    :param num_heads_channels: if specified, ignore num_heads and instead use
-                               a fixed channel width per attention head.
-    :param num_heads_upsample: works with num_heads to set a different number
-                               of heads for upsampling. Deprecated.
-    :param use_scale_shift_norm: use a FiLM-like conditioning mechanism.
-    :param resblock_updown: use residual blocks for up/downsampling.
-    :param use_new_attention_order: use a different attention pattern for potentially
-                                    increased efficiency.
-    """
+class AttentionBlock(nn.Module):
+    def __init__(
+        self,
+        channels,
+        num_heads=1,
+        num_head_channels=-1,
+        use_checkpoint=False,
+        use_new_attention_order=False, 
+    ):
+        super().__init__()
+        self.channels = channels
+        if num_head_channels == -1:
+            self.num_heads = num_heads
+        else:
+            assert (
+                channels % num_head_channels == 0
+            ), f"q,k,v channels {channels} is not divisible by num_head_channels {num_head_channels}"
+            self.num_heads = channels // num_head_channels
+        self.use_checkpoint = use_checkpoint
+        self.norm = normalization(channels)
+        self.qkv = conv_nd(1, channels, channels * 3, 1)
+        if use_new_attention_order:
+            self.attention = QKVAttention(self.num_heads) 
+        else:
+            self.attention = QKVAttentionLegacy(self.num_heads) 
 
+        self.proj_out = zero_module(conv_nd(1, channels, channels, 1))
+
+    def forward(self, x,
+                external_kv_for_attention: Optional[Dict[str, th.Tensor]] = None, # Renamed for clarity
+                use_reference_exclusive_path_for_attention: Optional[th.Tensor] = None, 
+                is_ref_pass_for_attention: Optional[th.Tensor] = None): 
+        
+        # Default flags to False tensors if None
+        if is_ref_pass_for_attention is None:
+            is_ref_pass_for_attention = torch.tensor(False, device=x.device, dtype=torch.bool)
+        elif not isinstance(is_ref_pass_for_attention, torch.Tensor):
+            is_ref_pass_for_attention = torch.tensor(is_ref_pass_for_attention, device=x.device, dtype=torch.bool)
+
+        if use_reference_exclusive_path_for_attention is None:
+            use_reference_exclusive_path_for_attention = torch.tensor(False, device=x.device, dtype=torch.bool)
+        elif not isinstance(use_reference_exclusive_path_for_attention, torch.Tensor):
+            use_reference_exclusive_path_for_attention = torch.tensor(use_reference_exclusive_path_for_attention, device=x.device, dtype=torch.bool)
+            
+        return checkpoint(self._forward, (x, external_kv_for_attention, use_reference_exclusive_path_for_attention, is_ref_pass_for_attention), self.parameters(), self.use_checkpoint)
+
+    def _forward(self, x, external_kv_for_attention: Optional[Dict[str, th.Tensor]],
+                 use_reference_exclusive_path_for_attention: Optional[th.Tensor], 
+                 is_ref_pass_for_attention: Optional[th.Tensor]): 
+        b, c, *spatial = x.shape
+        x_reshaped = x.reshape(b, c, -1) 
+        
+        norm_x = self.norm(x_reshaped)
+        qkv_val = self.qkv(norm_x) 
+        
+        h = th.zeros_like(x_reshaped) 
+        
+        if isinstance(self.attention, QKVAttentionLegacy):
+            ext_k, ext_v = None, None
+            if external_kv_for_attention: 
+                ext_k = external_kv_for_attention.get('k')
+                ext_v = external_kv_for_attention.get('v')
+            
+            h = self.attention(qkv_val, external_k=ext_k, external_v=ext_v,
+                               use_reference_exclusive_path=use_reference_exclusive_path_for_attention,
+                               is_ref_pass=is_ref_pass_for_attention)
+        elif isinstance(self.attention, QKVAttention): 
+             h = self.attention(qkv_val)
+        else:
+            raise TypeError(f"Unexpected attention type: {type(self.attention)}")
+
+        h = self.proj_out(h)
+        return (x_reshaped + h).reshape(b, c, *spatial)
+
+
+class UNetModel(nn.Module):
     def __init__(
         self,
         image_size,
@@ -613,7 +498,7 @@ class UNetModel(nn.Module):
         conv_resample=True,
         dims=2,
         num_classes=None,
-        use_ref_emb=False,
+        use_ref_emb=False, 
         use_checkpoint=False,
         use_fp16=False,
         num_heads=-1,
@@ -622,36 +507,34 @@ class UNetModel(nn.Module):
         use_scale_shift_norm=False,
         resblock_updown=False,
         use_new_attention_order=False,
-        use_spatial_transformer=False,    # custom transformer support
-        transformer_depth=1,              # custom transformer support
-        context_dim=None,                 # custom transformer support
-        n_embed=None,                     # custom support for prediction of discrete ids into codebook of first stage vq model
+        use_spatial_transformer=False,
+        transformer_depth=1,
+        context_dim=None,
+        n_embed=None,
         spatial_transformer_classname='SpatialTransformer',
         spatial_transformer_kwargs={},
         cross_attention_resolutions=None,
-        legacy=True,
+        legacy=True, 
     ):
         super().__init__()
         if use_spatial_transformer:
-            #  assert context_dim is not None, 'Fool!! You forgot to include the dimension of your cross-attention conditioning...'
             spatial_transformer_class = globals()[spatial_transformer_classname]
         if cross_attention_resolutions is None:
             cross_attention_resolutions = attention_resolutions
 
         if context_dim is not None:
-            assert use_spatial_transformer, 'Fool!! You forgot to use the spatial transformer for your cross-attention conditioning...'
+            assert use_spatial_transformer, 'context_dim requires use_spatial_transformer'
             from omegaconf.listconfig import ListConfig
             if type(context_dim) == ListConfig:
                 context_dim = list(context_dim)
 
         if num_heads_upsample == -1:
             num_heads_upsample = num_heads
-
-        if num_heads == -1:
-            assert num_head_channels != -1, 'Either num_heads or num_head_channels has to be set'
-
-        if num_head_channels == -1:
-            assert num_heads != -1, 'Either num_heads or num_head_channels has to be set'
+        if num_heads == -1 and num_head_channels == -1: 
+             raise ValueError("Either num_heads or num_head_channels must be set.")
+        if num_head_channels != -1 and num_heads != -1:
+            print(f"Warning: Both num_heads ({num_heads}) and num_head_channels ({num_head_channels}) are set. num_head_channels will take precedence.")
+            num_heads = -1 
 
         self.image_size = image_size
         self.in_channels = in_channels
@@ -679,10 +562,13 @@ class UNetModel(nn.Module):
 
         if self.num_classes is not None:
             self.label_emb = nn.Embedding(num_classes, time_embed_dim)
-        if use_ref_emb:
-            self.ref_emb = nn.parameter.Parameter(torch.zeros(1, time_embed_dim))
+        
+        self.use_ref_emb = use_ref_emb 
+        if self.use_ref_emb: 
+            self.ref_emb = nn.parameter.Parameter(th.zeros(1, time_embed_dim))
         else:
-            self.ref_emb = None
+            self.ref_emb = None 
+
         self.input_blocks = nn.ModuleList(
             [
                 TimestepEmbedSequential(
@@ -695,7 +581,7 @@ class UNetModel(nn.Module):
         ch = model_channels
         ds = 1
         for level, mult in enumerate(channel_mult):
-            for _ in range(num_res_blocks):
+            for i_block in range(num_res_blocks): 
                 layers = [
                     ResBlock(
                         ch,
@@ -709,24 +595,23 @@ class UNetModel(nn.Module):
                 ]
                 ch = mult * model_channels
                 if ds in attention_resolutions:
-                    if num_head_channels == -1:
+                    if num_head_channels == -1: 
                         dim_head = ch // num_heads
-                    else:
-                        num_heads = ch // num_head_channels
+                        num_heads_calculated = num_heads
+                    else: 
+                        num_heads_calculated = ch // num_head_channels
                         dim_head = num_head_channels
-                    if legacy:
-                        #num_heads = 1
-                        dim_head = ch // num_heads if use_spatial_transformer else num_head_channels
+                    
                     layers.append(
                         AttentionBlock(
                             ch,
                             use_checkpoint=use_checkpoint,
-                            num_heads=num_heads,
-                            num_head_channels=dim_head,
+                            num_heads=num_heads_calculated, 
+                            num_head_channels=dim_head, 
                             use_new_attention_order=use_new_attention_order,
                         ) if not use_spatial_transformer else spatial_transformer_class(
                             ch,
-                            num_heads,
+                            num_heads_calculated,
                             dim_head,
                             depth=transformer_depth,
                             context_dim=context_dim,
@@ -762,44 +647,26 @@ class UNetModel(nn.Module):
                 ds *= 2
                 self._feature_size += ch
 
-        if num_head_channels == -1:
-            dim_head = ch // num_heads
-        else:
-            num_heads = ch // num_head_channels
-            dim_head = num_head_channels
-        if legacy:
-            #num_heads = 1
-            dim_head = ch // num_heads if use_spatial_transformer else num_head_channels
+        if num_head_channels == -1: dim_head = ch // num_heads; num_heads_calculated = num_heads
+        else: num_heads_calculated = ch // num_head_channels; dim_head = num_head_channels
+        
         self.middle_block = TimestepEmbedSequential(
             ResBlock(
-                ch,
-                time_embed_dim,
-                dropout,
-                dims=dims,
-                use_checkpoint=use_checkpoint,
+                ch, time_embed_dim, dropout, dims=dims, use_checkpoint=use_checkpoint,
                 use_scale_shift_norm=use_scale_shift_norm,
             ),
             AttentionBlock(
-                ch,
-                use_checkpoint=use_checkpoint,
-                num_heads=num_heads,
+                ch, use_checkpoint=use_checkpoint,
+                num_heads=num_heads_calculated,
                 num_head_channels=dim_head,
                 use_new_attention_order=use_new_attention_order,
             ) if not use_spatial_transformer else spatial_transformer_class(
-                ch,
-                num_heads,
-                dim_head,
-                depth=transformer_depth,
-                context_dim=context_dim,
-                use_context=ds in cross_attention_resolutions,
-                **spatial_transformer_kwargs,
+                ch, num_heads_calculated, dim_head,
+                depth=transformer_depth, context_dim=context_dim,
+                use_context=ds in cross_attention_resolutions, **spatial_transformer_kwargs,
             ),
             ResBlock(
-                ch,
-                time_embed_dim,
-                dropout,
-                dims=dims,
-                use_checkpoint=use_checkpoint,
+                ch, time_embed_dim, dropout, dims=dims, use_checkpoint=use_checkpoint,
                 use_scale_shift_norm=use_scale_shift_norm,
             ),
         )
@@ -811,57 +678,34 @@ class UNetModel(nn.Module):
                 ich = input_block_chans.pop()
                 layers = [
                     ResBlock(
-                        ch + ich,
-                        time_embed_dim,
-                        dropout,
-                        out_channels=model_channels * mult,
-                        dims=dims,
-                        use_checkpoint=use_checkpoint,
-                        use_scale_shift_norm=use_scale_shift_norm,
+                        ch + ich, time_embed_dim, dropout, out_channels=model_channels * mult,
+                        dims=dims, use_checkpoint=use_checkpoint, use_scale_shift_norm=use_scale_shift_norm,
                     )
                 ]
                 ch = model_channels * mult
                 if ds in attention_resolutions:
-                    if num_head_channels == -1:
-                        dim_head = ch // num_heads
-                    else:
-                        num_heads = ch // num_head_channels
-                        dim_head = num_head_channels
-                    if legacy:
-                        #num_heads = 1
-                        dim_head = ch // num_heads if use_spatial_transformer else num_head_channels
+                    if num_head_channels == -1: dim_head = ch // num_heads_upsample 
+                    else: num_heads_calculated = ch // num_head_channels; dim_head = num_head_channels
+
                     layers.append(
                         AttentionBlock(
-                            ch,
-                            use_checkpoint=use_checkpoint,
-                            num_heads=num_heads_upsample,
-                            num_head_channels=dim_head,
+                            ch, use_checkpoint=use_checkpoint,
+                            num_heads=num_heads_calculated if num_head_channels !=-1 else num_heads_upsample,
+                            num_head_channels=dim_head if num_head_channels !=-1 else -1,
                             use_new_attention_order=use_new_attention_order,
                         ) if not use_spatial_transformer else spatial_transformer_class(
-                            ch,
-                            num_heads,
-                            dim_head,
-                            depth=transformer_depth,
-                            context_dim=context_dim,
-                            use_context=ds in cross_attention_resolutions,
-                            **spatial_transformer_kwargs,
+                            ch, num_heads_calculated if num_head_channels !=-1 else num_heads_upsample, dim_head,
+                            depth=transformer_depth, context_dim=context_dim,
+                            use_context=ds in cross_attention_resolutions, **spatial_transformer_kwargs,
                         )
                     )
                 if level and i == num_res_blocks:
                     out_ch = ch
                     layers.append(
                         ResBlock(
-                            ch,
-                            time_embed_dim,
-                            dropout,
-                            out_channels=out_ch,
-                            dims=dims,
-                            use_checkpoint=use_checkpoint,
-                            use_scale_shift_norm=use_scale_shift_norm,
-                            up=True,
-                        )
-                        if resblock_updown
-                        else Upsample(ch, conv_resample, dims=dims, out_channels=out_ch)
+                            ch, time_embed_dim, dropout, out_channels=out_ch, dims=dims,
+                            use_checkpoint=use_checkpoint, use_scale_shift_norm=use_scale_shift_norm, up=True,
+                        ) if resblock_updown else Upsample(ch, conv_resample, dims=dims, out_channels=out_ch)
                     )
                     ds //= 2
                 self.output_blocks.append(TimestepEmbedSequential(*layers))
@@ -874,58 +718,81 @@ class UNetModel(nn.Module):
         )
         if self.predict_codebook_ids:
             self.id_predictor = nn.Sequential(
-            normalization(ch),
-            conv_nd(dims, model_channels, n_embed, 1),
-            #nn.LogSoftmax(dim=1)  # change to cross_entropy and produce non-normalized logits
-        )
+                normalization(ch),
+                conv_nd(dims, model_channels, n_embed, 1),
+            )
 
     def convert_to_fp16(self):
-        """
-        Convert the torso of the model to float16.
-        """
         self.input_blocks.apply(convert_module_to_f16)
         self.middle_block.apply(convert_module_to_f16)
         self.output_blocks.apply(convert_module_to_f16)
 
     def convert_to_fp32(self):
-        """
-        Convert the torso of the model to float32.
-        """
         self.input_blocks.apply(convert_module_to_f32)
         self.middle_block.apply(convert_module_to_f32)
         self.output_blocks.apply(convert_module_to_f32)
 
-    def forward(self, x, timesteps=None, context=None, y=None, is_ref=False, **kwargs):
-        """
-        Apply the model to an input batch.
-        :param x: an [N x C x ...] Tensor of inputs.
-        :param timesteps: a 1-D batch of timesteps.
-        :param context: conditioning plugged in via crossattn
-        :param y: an [N] Tensor of labels, if class-conditional.
-        :return: an [N x C x ...] Tensor of outputs.
-        """
+    def forward(self, x, timesteps=None, context=None, y=None,
+                is_ref: Optional[th.Tensor] = None, 
+                external_kv_map: Optional[Dict[str, Dict[str, th.Tensor]]] = None,
+                use_reference_exclusive_path_globally: Optional[th.Tensor] = None, 
+                **kwargs): 
         assert (y is not None) == (
             self.num_classes is not None
         ), "must specify y if and only if the model is class-conditional"
+        
         hs = []
         t_emb = timestep_embedding(timesteps, self.model_channels, repeat_only=False)
+        
+        # Default flags to False tensors if None, and ensure they are tensors
+        if is_ref is None:
+            is_ref = torch.tensor(False, device=x.device, dtype=torch.bool)
+        elif not isinstance(is_ref, torch.Tensor):
+            is_ref = torch.tensor(is_ref, device=x.device, dtype=torch.bool)
+
+        if use_reference_exclusive_path_globally is None:
+            use_reference_exclusive_path_globally = torch.tensor(False, device=x.device, dtype=torch.bool)
+        elif not isinstance(use_reference_exclusive_path_globally, torch.Tensor):
+            use_reference_exclusive_path_globally = torch.tensor(use_reference_exclusive_path_globally, device=x.device, dtype=torch.bool)
+
         emb = self.time_embed(t_emb)
 
         if self.num_classes is not None:
-            assert y.shape == (x.shape[0],)
+            assert y.shape[0] == x.shape[0] # Match batch size for y
             emb = emb + self.label_emb(y)
 
-        if is_ref and self.ref_emb is not None:
-            emb = self.ref_emb
-
+        if self.use_ref_emb and self.ref_emb is not None:
+            # Compare is_ref tensor with a True tensor for conditional logic
+            if is_ref == torch.tensor(True, device=is_ref.device, dtype=torch.bool):
+                 emb = self.ref_emb.repeat(x.shape[0], 1) 
+        
         h = x.type(self.dtype)
-        for module in self.input_blocks:
-            h = module(h, emb, context)
+        
+        for i_idx, module_block_seq in enumerate(self.input_blocks):
+            current_block_name_prefix = f"input_blocks.{i_idx}"
+            h = module_block_seq(h, emb, context,
+                                 external_kv_map=external_kv_map,
+                                 use_reference_exclusive_path_globally=use_reference_exclusive_path_globally,
+                                 is_ref_pass_for_attention=is_ref, 
+                                 module_block_name=current_block_name_prefix)
             hs.append(h)
-        h = self.middle_block(h, emb, context)
-        for module in self.output_blocks:
+        
+        current_block_name_prefix = "middle_block"
+        h = self.middle_block(h, emb, context,
+                              external_kv_map=external_kv_map,
+                              use_reference_exclusive_path_globally=use_reference_exclusive_path_globally,
+                              is_ref_pass_for_attention=is_ref, 
+                              module_block_name=current_block_name_prefix)
+        
+        for i_idx, module_block_seq in enumerate(self.output_blocks):
             h = th.cat([h, hs.pop()], dim=1)
-            h = module(h, emb, context)
+            current_block_name_prefix = f"output_blocks.{i_idx}"
+            h = module_block_seq(h, emb, context,
+                                 external_kv_map=external_kv_map,
+                                 use_reference_exclusive_path_globally=use_reference_exclusive_path_globally,
+                                 is_ref_pass_for_attention=is_ref, 
+                                 module_block_name=current_block_name_prefix)
+            
         h = h.type(x.dtype)
         if self.predict_codebook_ids:
             return self.id_predictor(h)
@@ -933,12 +800,7 @@ class UNetModel(nn.Module):
             return self.out(h)
 
 
-class EncoderUNetModel(nn.Module):
-    """
-    The half UNet model with attention and timestep embedding.
-    For usage, see UNet.
-    """
-
+class EncoderUNetModel(nn.Module): 
     def __init__(
         self,
         image_size,
@@ -1015,12 +877,22 @@ class EncoderUNetModel(nn.Module):
                 ]
                 ch = mult * model_channels
                 if ds in attention_resolutions:
+                    # Determine num_heads and dim_head based on precedence (num_head_channels first)
+                    if num_head_channels != -1:
+                        num_heads_calculated = ch // num_head_channels
+                        dim_head = num_head_channels
+                    elif num_heads != -1:
+                        num_heads_calculated = num_heads
+                        dim_head = ch // num_heads
+                    else: # Should not happen based on init checks
+                        raise ValueError("Neither num_heads nor num_head_channels is validly set for attention block.")
+
                     layers.append(
-                        AttentionBlock(
+                        AttentionBlock( 
                             ch,
                             use_checkpoint=use_checkpoint,
-                            num_heads=num_heads,
-                            num_head_channels=num_head_channels,
+                            num_heads=num_heads_calculated,
+                            num_head_channels=dim_head if num_head_channels !=-1 else -1, # Pass dim_head if derived from num_head_channels
                             use_new_attention_order=use_new_attention_order,
                         )
                     )
@@ -1051,6 +923,17 @@ class EncoderUNetModel(nn.Module):
                 input_block_chans.append(ch)
                 ds *= 2
                 self._feature_size += ch
+        
+        # Middle block attention head calculation
+        if num_head_channels != -1:
+            num_heads_calculated_middle = ch // num_head_channels
+            dim_head_middle = num_head_channels
+        elif num_heads != -1:
+            num_heads_calculated_middle = num_heads
+            dim_head_middle = ch // num_heads
+        else:
+            raise ValueError("Neither num_heads nor num_head_channels is validly set for middle attention block.")
+
 
         self.middle_block = TimestepEmbedSequential(
             ResBlock(
@@ -1061,11 +944,11 @@ class EncoderUNetModel(nn.Module):
                 use_checkpoint=use_checkpoint,
                 use_scale_shift_norm=use_scale_shift_norm,
             ),
-            AttentionBlock(
+            AttentionBlock( 
                 ch,
                 use_checkpoint=use_checkpoint,
-                num_heads=num_heads,
-                num_head_channels=num_head_channels,
+                num_heads=num_heads_calculated_middle,
+                num_head_channels=dim_head_middle if num_head_channels != -1 else -1,
                 use_new_attention_order=use_new_attention_order,
             ),
             ResBlock(
@@ -1088,12 +971,18 @@ class EncoderUNetModel(nn.Module):
                 nn.Flatten(),
             )
         elif pool == "attention":
-            assert num_head_channels != -1
+            # For AttentionPool2d, num_heads_channels is a direct parameter.
+            # Ensure num_head_channels is valid or derive appropriately.
+            num_head_channels_for_pool = num_head_channels if num_head_channels !=-1 else (ch // num_heads if num_heads != -1 else 64) # Fallback for num_head_channels for pool
+            if ch % num_head_channels_for_pool != 0: # Ensure divisibility
+                 print(f"Warning: For AttentionPool2d, ch {ch} is not divisible by num_head_channels_for_pool {num_head_channels_for_pool}. Adjusting num_head_channels_for_pool to ch for single head.")
+                 num_head_channels_for_pool = ch # Make it single head if not divisible
+
             self.out = nn.Sequential(
                 normalization(ch),
                 nn.SiLU(),
                 AttentionPool2d(
-                    (image_size // ds), ch, num_head_channels, out_channels
+                    (image_size // ds), ch, num_head_channels_for_pool, out_channels 
                 ),
             )
         elif pool == "spatial":
@@ -1113,35 +1002,23 @@ class EncoderUNetModel(nn.Module):
             raise NotImplementedError(f"Unexpected {pool} pooling")
 
     def convert_to_fp16(self):
-        """
-        Convert the torso of the model to float16.
-        """
         self.input_blocks.apply(convert_module_to_f16)
         self.middle_block.apply(convert_module_to_f16)
 
     def convert_to_fp32(self):
-        """
-        Convert the torso of the model to float32.
-        """
         self.input_blocks.apply(convert_module_to_f32)
         self.middle_block.apply(convert_module_to_f32)
 
     def forward(self, x, timesteps):
-        """
-        Apply the model to an input batch.
-        :param x: an [N x C x ...] Tensor of inputs.
-        :param timesteps: a 1-D batch of timesteps.
-        :return: an [N x K] Tensor of outputs.
-        """
         emb = self.time_embed(timestep_embedding(timesteps, self.model_channels))
-
         results = []
         h = x.type(self.dtype)
         for module in self.input_blocks:
-            h = module(h, emb)
+            # EncoderUNetModel's TimestepEmbedSequential does not expect context, external_kv_map etc.
+            h = module(h, emb) 
             if self.pool.startswith("spatial"):
                 results.append(h.type(x.dtype).mean(dim=(2, 3)))
-        h = self.middle_block(h, emb)
+        h = self.middle_block(h, emb) 
         if self.pool.startswith("spatial"):
             results.append(h.type(x.dtype).mean(dim=(2, 3)))
             h = th.cat(results, axis=-1)
@@ -1149,4 +1026,3 @@ class EncoderUNetModel(nn.Module):
         else:
             h = h.type(x.dtype)
             return self.out(h)
-

@@ -1,5 +1,6 @@
 """SAMPLING ONLY."""
 
+from typing import Optional, Dict # Added
 import torch
 import numpy as np
 from tqdm import tqdm
@@ -12,7 +13,7 @@ from ldm import cache_kv
 class DDIMSampler(object):
     def __init__(self, model, schedule="uniform", print_tqdm=False, **kwargs):
         super().__init__()
-        self.model = model
+        self.model = model # This is LatentDiffusion instance
         self.ddpm_num_timesteps = model.num_timesteps
         self.schedule = schedule
         self.print_tqdm = print_tqdm
@@ -33,14 +34,12 @@ class DDIMSampler(object):
         self.register_buffer('alphas_cumprod', to_torch(alphas_cumprod))
         self.register_buffer('alphas_cumprod_prev', to_torch(self.model.alphas_cumprod_prev))
 
-        # calculations for diffusion q(x_t | x_{t-1}) and others
         self.register_buffer('sqrt_alphas_cumprod', to_torch(np.sqrt(alphas_cumprod.cpu())))
         self.register_buffer('sqrt_one_minus_alphas_cumprod', to_torch(np.sqrt(1. - alphas_cumprod.cpu())))
         self.register_buffer('log_one_minus_alphas_cumprod', to_torch(np.log(1. - alphas_cumprod.cpu())))
         self.register_buffer('sqrt_recip_alphas_cumprod', to_torch(np.sqrt(1. / alphas_cumprod.cpu())))
         self.register_buffer('sqrt_recipm1_alphas_cumprod', to_torch(np.sqrt(1. / alphas_cumprod.cpu() - 1)))
 
-        # ddim sampling parameters
         ddim_sigmas, ddim_alphas, ddim_alphas_prev = make_ddim_sampling_parameters(alphacums=alphas_cumprod.cpu(),
                                                                                    ddim_timesteps=self.ddim_timesteps,
                                                                                    eta=ddim_eta,verbose=verbose)
@@ -75,13 +74,10 @@ class DDIMSampler(object):
                log_every_t=100,
                unconditional_guidance_scale=1.,
                unconditional_conditioning=None,
-               # this has to come in the same format as the conditioning, # e.g. as encoded tokens, ...
+               external_kv_map: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
+               use_reference_exclusive_path_globally: Optional[torch.Tensor] = None,
                **kwargs
                ):
-        '''
-        Args:
-            conditioning: condition(s) after condition model, can be a single tensor or a dict of tensors, ex. {'LR_image': tensor, }
-        '''
         if conditioning is not None:
             if isinstance(conditioning, dict):
                 cbs = list(conditioning.values())[0].shape[0]
@@ -92,7 +88,6 @@ class DDIMSampler(object):
                     print(f"Warning: Got {conditioning.shape[0]} conditionings but batch-size is {batch_size}")
 
         self.make_schedule(ddim_num_steps=S, ddim_eta=eta, verbose=verbose)
-        # sampling
         C, H, W = shape
         size = (batch_size, C, H, W)
         print(f'Data shape for DDIM sampling is {size}, eta {eta}')
@@ -111,6 +106,8 @@ class DDIMSampler(object):
                                                     log_every_t=log_every_t,
                                                     unconditional_guidance_scale=unconditional_guidance_scale,
                                                     unconditional_conditioning=unconditional_conditioning,
+                                                    external_kv_map=external_kv_map, 
+                                                    use_reference_exclusive_path_globally=use_reference_exclusive_path_globally 
                                                     )
         return samples, intermediates
 
@@ -120,7 +117,10 @@ class DDIMSampler(object):
                       callback=None, timesteps=None, quantize_denoised=False,
                       mask=None, x0=None, img_callback=None, log_every_t=100,
                       temperature=1., noise_dropout=0., score_corrector=None, corrector_kwargs=None,
-                      unconditional_guidance_scale=1., unconditional_conditioning=None,):
+                      unconditional_guidance_scale=1., unconditional_conditioning=None, 
+                      external_kv_map: Optional[Dict[str, Dict[str, torch.Tensor]]] = None, 
+                      use_reference_exclusive_path_globally: Optional[torch.Tensor] = None  
+                      ):
         device = self.model.betas.device
         b = shape[0]
         if x_T is None:
@@ -138,7 +138,7 @@ class DDIMSampler(object):
         time_range = reversed(range(0,timesteps)) if ddim_use_original_steps else np.flip(timesteps)
         total_steps = timesteps if ddim_use_original_steps else timesteps.shape[0]
         print(f"Running DDIM Sampling with {total_steps} timesteps")
-        print('DDIM timesteps: ', timesteps)  # debug
+        # print('DDIM timesteps: ', timesteps) 
 
         if self.print_tqdm:
             iterator = tqdm(time_range, desc='DDIM Sampler', total=total_steps)
@@ -151,21 +151,27 @@ class DDIMSampler(object):
 
             if mask is not None:
                 assert x0 is not None
-                img_orig = self.model.q_sample(x0, ts)  # TODO: deterministic forward pass?
+                img_orig = self.model.q_sample(x0, ts)  
                 img = img_orig * mask + (1. - mask) * img
 
-            if self.model.use_cache_kv:
-                if i == 0:
-                    cache_kv.mode = 'save'
-                else:
-                    cache_kv.mode = 'use'
+            # `cache_kv` module logic for PyTorch-based K/V caching (not directly for ONNX external K/V consumption)
+            # For ONNX inference using external_kv_map, this PyTorch cache_kv system is not active.
+            # if self.model.use_cache_kv: # self.model is LatentDiffusion
+            #     if i == 0: # This logic is specific to how K/V might be populated for multi-step processes in PyTorch
+            #         cache_kv.mode = 'save'
+            #     else:
+            #         cache_kv.mode = 'use'
+
 
             outs = self.p_sample_ddim(img, cond, ts, index=index, use_original_steps=ddim_use_original_steps,
                                       quantize_denoised=quantize_denoised, temperature=temperature,
                                       noise_dropout=noise_dropout, score_corrector=score_corrector,
                                       corrector_kwargs=corrector_kwargs,
                                       unconditional_guidance_scale=unconditional_guidance_scale,
-                                      unconditional_conditioning=unconditional_conditioning)
+                                      unconditional_conditioning=unconditional_conditioning, 
+                                      external_kv_map=external_kv_map,  
+                                      use_reference_exclusive_path_globally=use_reference_exclusive_path_globally 
+                                      )
             img, pred_x0 = outs
             if callback: callback(i)
             if img_callback: img_callback(pred_x0, i)
@@ -179,20 +185,55 @@ class DDIMSampler(object):
     @torch.no_grad()
     def p_sample_ddim(self, x, c, t, index, repeat_noise=False, use_original_steps=False, quantize_denoised=False,
                       temperature=1., noise_dropout=0., score_corrector=None, corrector_kwargs=None,
-                      unconditional_guidance_scale=1., unconditional_conditioning=None):
+                      unconditional_guidance_scale=1., unconditional_conditioning=None, 
+                      external_kv_map: Optional[Dict[str, Dict[str, torch.Tensor]]] = None, 
+                      use_reference_exclusive_path_globally: Optional[torch.Tensor] = None): 
         b, *_, device = *x.shape, x.device
 
+        is_ref_ddim_pass_bool = False # For LatentDiffusion.apply_model in PyTorch path, it's a bool
+        
+        # Ensure tensor for ONNX compatibility if this path were to be traced (though it's for PyTorch sampling)
+        if use_reference_exclusive_path_globally is not None and not isinstance(use_reference_exclusive_path_globally, torch.Tensor):
+            use_reference_exclusive_path_globally = torch.tensor(use_reference_exclusive_path_globally, device=device, dtype=torch.bool)
+        elif use_reference_exclusive_path_globally is None: # Default to False tensor if None
+            use_reference_exclusive_path_globally = torch.tensor(False, device=device, dtype=torch.bool)
+
+
         if unconditional_conditioning is None or unconditional_guidance_scale == 1.:
-            e_t = self.model.apply_model(x, t, c)
+            e_t = self.model.apply_model(x, t, c,
+                                         external_kv_map=external_kv_map, 
+                                         use_reference_exclusive_path_globally=use_reference_exclusive_path_globally,
+                                         is_ref_for_unet=is_ref_ddim_pass_bool) # Pass Python bool
         else:
             x_in = torch.cat([x] * 2)
             t_in = torch.cat([t] * 2)
-            if isinstance(c, dict):
-                c_in = {k: torch.cat([unconditional_conditioning[k], c[k]]) for k in c.keys()}
-            else:
+            
+            # Handle conditioning for CFG
+            # `c` is the learned conditioning for the conditional pass
+            # `unconditional_conditioning` is the learned conditioning for the unconditional pass
+            
+            # If `c` and `unconditional_conditioning` are dicts (multiple condition types)
+            if isinstance(c, dict) and isinstance(unconditional_conditioning, dict):
+                c_in = {}
+                for key_cond in c.keys():
+                    if key_cond in unconditional_conditioning:
+                        c_in[key_cond] = torch.cat([unconditional_conditioning[key_cond], c[key_cond]])
+                    else: # Should not happen if uc is derived from c
+                        c_in[key_cond] = torch.cat([torch.zeros_like(c[key_cond]), c[key_cond]]) 
+            elif c is None and unconditional_conditioning is not None : # Unconditional model, but CFG still attempted?
+                 c_in = torch.cat([unconditional_conditioning, torch.zeros_like(unconditional_conditioning)]) # Placeholder for cond part
+            elif c is not None and unconditional_conditioning is not None: # Both are single tensors
                 c_in = torch.cat([unconditional_conditioning, c])
-            e_t_uncond, e_t = self.model.apply_model(x_in, t_in, c_in).chunk(2)
-            e_t = e_t_uncond + unconditional_guidance_scale * (e_t - e_t_uncond)
+            else: # One is None, the other is not, or both None (but CFG implies uc is not None)
+                raise ValueError("Mismatched conditioning structure for CFG in DDIMSampler.")
+
+            # Pass the same external_kv_map and flags for both unconditional and conditional passes
+            # The UNet should handle them based on the actual content of c_in (e.g., zeroed ref for unconditional)
+            e_t_uncond, e_t_cond = self.model.apply_model(x_in, t_in, c_in,
+                                                          external_kv_map=external_kv_map, 
+                                                          use_reference_exclusive_path_globally=use_reference_exclusive_path_globally,
+                                                          is_ref_for_unet=is_ref_ddim_pass_bool).chunk(2) # Pass Python bool
+            e_t = e_t_uncond + unconditional_guidance_scale * (e_t_cond - e_t_uncond)
 
         if score_corrector is not None:
             assert self.model.parameterization == "eps"
@@ -202,17 +243,15 @@ class DDIMSampler(object):
         alphas_prev = self.model.alphas_cumprod_prev if use_original_steps else self.ddim_alphas_prev
         sqrt_one_minus_alphas = self.model.sqrt_one_minus_alphas_cumprod if use_original_steps else self.ddim_sqrt_one_minus_alphas
         sigmas = self.model.ddim_sigmas_for_original_num_steps if use_original_steps else self.ddim_sigmas
-        # select parameters corresponding to the currently considered timestep
+        
         a_t = torch.full((b, 1, 1, 1), alphas[index], device=device)
         a_prev = torch.full((b, 1, 1, 1), alphas_prev[index], device=device)
         sigma_t = torch.full((b, 1, 1, 1), sigmas[index], device=device)
         sqrt_one_minus_at = torch.full((b, 1, 1, 1), sqrt_one_minus_alphas[index],device=device)
 
-        # current prediction for x_0
         pred_x0 = (x - sqrt_one_minus_at * e_t) / a_t.sqrt()
         if quantize_denoised:
             pred_x0, _, *_ = self.model.first_stage_model.quantize(pred_x0)
-        # direction pointing to x_t
         dir_xt = (1. - a_prev - sigma_t**2).sqrt() * e_t
         noise = sigma_t * noise_like(x.shape, device, repeat_noise) * temperature
         if noise_dropout > 0.:

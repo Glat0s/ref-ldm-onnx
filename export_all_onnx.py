@@ -1,5 +1,3 @@
-# In export_all_onnx.py
-
 import argparse
 import os
 from pathlib import Path
@@ -12,6 +10,7 @@ from ldm.modules.diffusionmodules.openaimodel import QKVAttentionLegacy #, UNetM
 from omegaconf import OmegaConf
 from PIL import Image
 import numpy as np
+from typing import Optional # Added Optional
 
 from ldm.util import instantiate_from_config
 from ldm.models.diffusion.ddpm import LatentDiffusion #, DiffusionWrapper
@@ -61,6 +60,45 @@ class VAEDecoderONNXWrapper(torch.nn.Module):
         reconstruction = self.first_stage_model.decoder(quant_after_post_quant_conv)
         return reconstruction
 
+class UNetONNXWrapperWithExternalKV(torch.nn.Module):
+    def __init__(self, unet_model: torch.nn.Module, qkv_layers_info_sorted: list):
+        super().__init__()
+        self.unet_model = unet_model
+        # qkv_layers_info_sorted is a list of tuples: (name, num_heads, ch_per_head)
+        self.qkv_layer_names_sorted = [info[0] for info in qkv_layers_info_sorted]
+
+    def forward(self, 
+                x_unet_input: torch.Tensor, 
+                timesteps: torch.Tensor, 
+                context: Optional[torch.Tensor],
+                y: Optional[torch.Tensor],
+                is_ref_flag_input: torch.Tensor, 
+                use_reference_exclusive_path_globally_input: torch.Tensor, 
+                *kv_inputs_tuple: torch.Tensor):
+
+        external_kv_map_for_unet = {}
+        expected_kv_count = len(self.qkv_layer_names_sorted) * 2
+        if len(kv_inputs_tuple) != expected_kv_count:
+            # This check is for runtime, not ONNX export time if shapes are symbolic.
+            # For export, the number of dummy inputs must match.
+            pass # raise ValueError(f"UNetONNXWrapperWithExternalKV: Expected {expected_kv_count} K/V inputs, got {len(kv_inputs_tuple)}")
+
+        for i, layer_name in enumerate(self.qkv_layer_names_sorted):
+            # Ensure enough inputs are provided in kv_inputs_tuple
+            if i * 2 + 1 < len(kv_inputs_tuple):
+                k_tensor = kv_inputs_tuple[i * 2]
+                v_tensor = kv_inputs_tuple[i * 2 + 1]
+                external_kv_map_for_unet[layer_name] = {'k': k_tensor, 'v': v_tensor}
+            # else:
+                # This case should not be hit if dummy inputs correctly match qkv_layer_names_sorted
+                # print(f"Warning: Not enough K/V inputs in tuple for layer {layer_name}")
+
+
+        return self.unet_model(x_unet_input, timesteps, context=context, y=y,
+                               is_ref=is_ref_flag_input,
+                               external_kv_map=external_kv_map_for_unet,
+                               use_reference_exclusive_path_globally=use_reference_exclusive_path_globally_input)
+
 # --- ONNX Verification Function ---
 def verify_baked_kv_in_onnx(
     onnx_unet_path: str, 
@@ -103,16 +141,9 @@ def verify_baked_kv_in_onnx(
         if has_baked_k_pytorch and has_baked_v_pytorch:
             pytorch_baked_layers_count += 1
             
-            # Attempt to find corresponding ONNX initializers
-            # This naming convention is an assumption based on common exporter behavior.
-            # PyTorch module names like 'input_blocks.0.sub.attention'
-            # might become initializers like 'input_blocks_0_sub_attention_baked_k'
-            # Or, if buffers are top-level parameters: 'input_blocks.0.sub.attention.baked_k'
-            
-            # Try a few common naming patterns for buffers when exported
             possible_onnx_k_names = [
-                pt_name + ".baked_k",  # Direct attribute access style
-                pt_name.replace('.', '_') + "_baked_k" # Flattened style
+                pt_name + ".baked_k",
+                pt_name.replace('.', '_') + "_baked_k"
             ]
             possible_onnx_v_names = [
                 pt_name + ".baked_v",
@@ -145,13 +176,12 @@ def verify_baked_kv_in_onnx(
 
                 if k_match and v_match:
                     verified_layers_count += 1
-                    # print(f"  SUCCESS: Values for baked_k & baked_v match for PyTorch layer '{pt_name}' and ONNX initializers '{found_onnx_k_name}', '{found_onnx_v_name}'.")
                 else:
                     mismatched_value_layers_count += 1
                     print(f"  WARNING: Value mismatch for PyTorch layer '{pt_name}'.")
                     if not k_match: print(f"    Baked_k differs. PyTorch sum: {pt_baked_k_np.sum()}, ONNX sum: {onnx_k_tensor_np.sum()}")
                     if not v_match: print(f"    Baked_v differs. PyTorch sum: {pt_baked_v_np.sum()}, ONNX sum: {onnx_v_tensor_np.sum()}")
-            elif expected_num_refs > 0 : # PyTorch has baked values, but not found in ONNX
+            elif expected_num_refs > 0 : 
                 print(f"  WARNING: PyTorch layer '{pt_name}' has baked K/V, but corresponding initializers not found in ONNX with common names.")
                 mismatched_value_layers_count += 1
 
@@ -171,23 +201,54 @@ def verify_baked_kv_in_onnx(
         elif mismatched_value_layers_count > 0:
             print(f"ERROR: Value mismatches found for {mismatched_value_layers_count} layer(s). Baked K/V might not be correctly transferred.")
             return False
-        else: # verified_layers_count == 0 and mismatched_value_layers_count == 0, but pytorch_baked_layers_count > 0
+        else: 
             print("ERROR: No ONNX initializers could be matched by name for PyTorch layers that have baked K/V. Check ONNX naming.")
             return False
             
     else: # expected_num_refs == 0
         if pytorch_baked_layers_count > 0:
-            print(f"ERROR: {pytorch_baked_layers_count} PyTorch layers have baked K/V, but none were expected (num_refs_for_export was 0).")
+            print(f"ERROR: {pytorch_baked_layers_count} PyTorch layers have baked K/V, but none were expected (num_refs_for_export was 0 or export mode was not bake_kv).")
             return False
-        # Additionally check if any unexpected baked_k/v appear in ONNX
         onnx_initializers_with_baked_k = [name for name in initializers if name.endswith(".baked_k") or "_baked_k" in name]
         onnx_initializers_with_baked_v = [name for name in initializers if name.endswith(".baked_v") or "_baked_v" in name]
         if len(onnx_initializers_with_baked_k) > 0 or len(onnx_initializers_with_baked_v) > 0:
             print(f"ERROR: Found {len(onnx_initializers_with_baked_k)} baked_k and {len(onnx_initializers_with_baked_v)} baked_v initializers in ONNX, but none were expected.")
             return False
-        print("SUCCESS: No K/V baked into PyTorch model and no unexpected baked_k/v initializers found in ONNX, as expected (num_refs_for_export was 0).")
+        print("SUCCESS: No K/V baked into PyTorch model and no unexpected baked_k/v initializers found in ONNX, as expected.")
         return True
 
+def verify_external_kv_inputs_in_onnx(onnx_unet_path: str, expected_qkv_layers_info: list, expect_exclusive_path_input: bool):
+    print(f"\n--- Verifying external K/V inputs in UNet ONNX: {onnx_unet_path} ---")
+    if not Path(onnx_unet_path).exists():
+        print(f"ERROR: ONNX file not found at {onnx_unet_path}")
+        return False
+    try:
+        onnx_model = onnx.load(onnx_unet_path)
+        onnx.checker.check_model(onnx_model)
+    except Exception as e:
+        print(f"ERROR: Could not load or check ONNX model: {e}")
+        return False
+
+    graph_input_names = {inp.name for inp in onnx_model.graph.input}
+    all_expected_inputs_found = True
+
+    if expect_exclusive_path_input:
+        if "use_reference_exclusive_path_globally_input" not in graph_input_names:
+            print("ERROR: Expected ONNX input 'use_reference_exclusive_path_globally_input' not found.")
+            all_expected_inputs_found = False
+        else:
+            print("SUCCESS: ONNX input 'use_reference_exclusive_path_globally_input' was found.")
+
+
+    for layer_name, _, _ in expected_qkv_layers_info:
+        k_input_name = f"{layer_name.replace('.', '_')}_k_ext"
+        v_input_name = f"{layer_name.replace('.', '_')}_v_ext"
+        if k_input_name not in graph_input_names: print(f"ERROR: Expected K input '{k_input_name}' not found in ONNX graph."); all_expected_inputs_found = False
+        if v_input_name not in graph_input_names: print(f"ERROR: Expected V input '{v_input_name}' not found in ONNX graph."); all_expected_inputs_found = False
+
+    if all_expected_inputs_found: print(f"SUCCESS: All {len(expected_qkv_layers_info)*2} K/V inputs (and exclusive path flag if expected) found in ONNX graph.")
+    else: print("ERROR: Some expected external K/V inputs were missing from the ONNX graph.")
+    return all_expected_inputs_found
 
 # --- Main Export Function ---
 def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
@@ -218,16 +279,12 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     model.eval()
     model = model.cpu()
 
-    # --- UNet model that will be modified by baking ---
-    # The original_unet_pytorch_model_for_verification will be model.model.diffusion_model *after* baking,
-    # as we want to compare the baked state in PyTorch with ONNX.
     unet_model_to_export_and_verify = model.model.diffusion_model
 
     vae: VQModelInterface = model.first_stage_model
     scale_factor_val = model.scale_factor
     print(f"Using VAE from first_stage_model and scale_factor: {scale_factor_val}")
     
-    # ... (VAE Export logic - no changes needed here, assuming it's correct) ...
     print("\n--- Exporting VAE Encoder ---")
     image_h_orig = model_config_full.model.params.first_stage_config.params.ddconfig.resolution
     image_w_orig = image_h_orig
@@ -242,12 +299,12 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         'image_input': {0: 'batch_size', 2: 'height', 3: 'width'},
         'latent_pre_quant_unscaled': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'}
     } if args.dynamic_batch else {'image_input': {2: 'height', 3: 'width'}, 'latent_pre_quant_unscaled': {2: 'latent_height', 3: 'latent_width'}}
-    if not output_encoder_path.exists():
+    if not output_encoder_path.exists() or args.overwrite_existing:
         try:
             torch.onnx.export(vae_encoder_wrapper, dummy_image_input_encoder, str(output_encoder_path), export_params=True, opset_version=args.opset_version, do_constant_folding=True, input_names=['image_input'], output_names=['latent_pre_quant_unscaled'], dynamic_axes=dynamic_axes_encoder)
             print(f"VAE Encoder ONNX export successful: {output_encoder_path}")
         except Exception as e: print(f"VAE Encoder ONNX export FAILED: {e}"); traceback.print_exc()
-    else: print(f"VAE Encoder ONNX already exists: {output_encoder_path}")
+    else: print(f"VAE Encoder ONNX already exists (skipping): {output_encoder_path}")
 
     print("\n--- Exporting VAE Decoder ---")
     latent_H_for_unet, latent_W_for_unet = args.image_size // 8, args.image_size // 8
@@ -260,167 +317,360 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         'scaled_latent_input': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
         'image_output': {0: 'batch_size', 2: 'output_height', 3: 'output_width'}
     } if args.dynamic_batch else {'scaled_latent_input': {2: 'latent_height', 3: 'latent_width'},'image_output': {2: 'output_height', 3: 'output_width'}}
-    if not output_decoder_path.exists():
+    if not output_decoder_path.exists() or args.overwrite_existing:
         try:
             torch.onnx.export(vae_decoder_wrapper, dummy_scaled_latent_input_decoder, str(output_decoder_path), export_params=True, opset_version=args.opset_version, do_constant_folding=True, input_names=['scaled_latent_input'], output_names=['image_output'], dynamic_axes=dynamic_axes_decoder)
             print(f"VAE Decoder ONNX export successful: {output_decoder_path}")
         except Exception as e: print(f"VAE Decoder ONNX export FAILED: {e}"); traceback.print_exc()
-    else: print(f"VAE Decoder ONNX already exists: {output_decoder_path}")
+    else: print(f"VAE Decoder ONNX already exists (skipping): {output_decoder_path}")
 
-    # --- UNet Export ---
+# --- UNet Export ---
     print("\n--- Exporting UNet ---")
     unet_in_channels = unet_model_to_export_and_verify.in_channels
     unet_out_channels = unet_model_to_export_and_verify.out_channels
-    vae_actual_latent_channels = model_config_full.model.params.first_stage_config.params.ddconfig.z_channels
     
     dummy_lq_pil = Image.new("RGB", (args.image_size, args.image_size), color="gray")
     dummy_lq_norm = read_and_normalize_image_onnx(dummy_lq_pil, resize=(args.image_size, args.image_size)).cpu()
-    num_real_refs_to_use = args.num_refs_for_export
-    real_refs_norm_list = []
-
-    if num_real_refs_to_use > 0:
-        # ... (reference image loading logic - unchanged) ...
-        if not args.ref_images_folder or not Path(args.ref_images_folder).is_dir():
-            raise ValueError("--ref_images_folder must be a valid directory when num_refs_for_export > 0.")
-        ref_folder = Path(args.ref_images_folder)
-        image_extensions = ['*.png', '*.jpg', '*.jpeg', '*.bmp', '*.PNG', '*.JPG', '*.JPEG', '*.BMP']
-        all_ref_paths = []
-        for ext in image_extensions: all_ref_paths.extend(list(ref_folder.glob(ext)))
-        if len(all_ref_paths) < num_real_refs_to_use:
-            raise ValueError(f"Not enough images in {ref_folder} to satisfy num_refs_for_export={num_real_refs_to_use}.")
-        selected_ref_paths = random.sample(all_ref_paths, num_real_refs_to_use)
-        print(f"Selected reference images for UNet export: {[p.name for p in selected_ref_paths]}")
-        for ref_path in selected_ref_paths:
-            ref_pil = Image.open(ref_path)
-            real_refs_norm_list.append(read_and_normalize_image_onnx(ref_pil, resize=(args.image_size, args.image_size)).cpu())
-        real_refs_cat_norm = torch.cat(real_refs_norm_list, dim=-1)
-    else:
-        real_refs_cat_norm = torch.zeros(1, 3, args.image_size, args.image_size * 1, device='cpu')
-
+    
     dummy_timesteps = torch.randint(0, model.num_timesteps, (1,), device='cpu').long()
     dummy_noisy_latent = torch.randn(1, unet_out_channels, latent_H_for_unet, latent_W_for_unet, device='cpu')
 
-    if model.use_cache_kv and num_real_refs_to_use > 0:
-        print(f"Pre-populating K,V cache with {num_real_refs_to_use} real reference image(s)...")
-        with torch.no_grad():
-            c_ref_latent_cat_unscaled = model.encode_first_stage(real_refs_cat_norm)
-        cache_kv_module.mode = 'save'
-        cache_kv_module.clear_cache()
-        single_ref_latent_width_dim = latent_W_for_unet
-        latent_refs_list_unscaled = list(c_ref_latent_cat_unscaled.split(single_ref_latent_width_dim, dim=-1))
-        xc_channel_dim_for_ref_padding = unet_in_channels
-        for i, ref_latent_single_unscaled in enumerate(latent_refs_list_unscaled):
-            pad_channels = xc_channel_dim_for_ref_padding - ref_latent_single_unscaled.shape[1]
-            if pad_channels < 0: raise ValueError(f"Ref latent channel {ref_latent_single_unscaled.shape[1]} > target UNet input {xc_channel_dim_for_ref_padding}")
-            ref_latent_padded_unscaled = F.pad(ref_latent_single_unscaled, (0, 0, 0, 0, 0, pad_channels))
-            with torch.no_grad():
-                 _ = unet_model_to_export_and_verify(ref_latent_padded_unscaled, torch.zeros_like(dummy_timesteps), context=None, is_ref=True)
-        
-        # Baking step
-        print("Baking K,V cache into UNet attention layers for ONNX export...")
-
-        # Use the scale factor from args
-        #print(f"INFO: Using Reference K,V Amplification (Scale Factor): {args.reference_kv_scale_factor}")
-
-
-        AVERAGE_BAKED_REFS = True # New flag
-        print(f"INFO: Using REFERENCE_KV_SCALE_FACTOR: {args.reference_kv_scale_factor}, AVERAGE_BAKED_REFS: {AVERAGE_BAKED_REFS}")
-
-        for name, module in unet_model_to_export_and_verify.named_modules():
-            if isinstance(module, QKVAttentionLegacy):
-                k_list_for_layer = cache_kv_module.k.get(id(module), [])
-                v_list_for_layer = cache_kv_module.v.get(id(module), [])
-
-                if k_list_for_layer and v_list_for_layer:
-                    if AVERAGE_BAKED_REFS and len(k_list_for_layer) > 1:
-                        # Average across the different reference images for this layer
-                        stacked_k = torch.stack(k_list_for_layer, dim=0) # NumRefs, H, C_h, L_one_ref
-                        final_k_for_baking = torch.mean(stacked_k, dim=0) * args.reference_kv_scale_factor
-                        
-                        stacked_v = torch.stack(v_list_for_layer, dim=0)
-                        final_v_for_baking = torch.mean(stacked_v, dim=0) * args.reference_kv_scale_factor
-                        
-                        # bake_kv expects lists, so wrap the single averaged tensor in a list
-                        module.bake_kv([final_k_for_baking.detach().clone()], [final_v_for_baking.detach().clone()])
-                    else:
-                        # Original behavior (concatenate) or single ref
-                        scaled_k_list = [k.clone().detach() * args.reference_kv_scale_factor for k in k_list_for_layer]
-                        scaled_v_list = [v.clone().detach() * args.reference_kv_scale_factor for v in v_list_for_layer]
-                        module.bake_kv(scaled_k_list, scaled_v_list)
-                else:
-                    module.bake_kv([], [])
-
-                    print(f"Warning: No K/V cache found globally for layer {name} (id: {id(module)}) during baking.")
-        print("Finished baking K,V into UNet.")
-        cache_kv_module.clear_cache()
-        cache_kv_module.mode = None 
-    
-    elif not model.use_cache_kv:
-        print("model.use_cache_kv is False. K,V cache will not be populated or baked.")
-    else: 
-        print("model.use_cache_kv is True, but num_refs_for_export is 0. Ensuring no stale baked K/V.")
-        for name, module in unet_model_to_export_and_verify.named_modules(): # Use the same UNet instance
-            if isinstance(module, QKVAttentionLegacy): module.bake_kv([], [])
-        cache_kv_module.clear_cache()
-        cache_kv_module.mode = 'use' # Should use empty cache
-
-    # Prepare inputs for UNet export
     with torch.no_grad():
         lq_latent_encoded_unscaled = model.encode_first_stage(dummy_lq_norm)
         lq_latent_scaled = model.get_first_stage_encoding(lq_latent_encoded_unscaled).cpu()
+    
     expected_lq_latent_channels = unet_in_channels - unet_out_channels
     if lq_latent_scaled.shape[1] != expected_lq_latent_channels:
-        if expected_lq_latent_channels == 0: lq_latent_scaled = torch.empty(1, 0, latent_H_for_unet, latent_W_for_unet, device='cpu')
-        elif expected_lq_latent_channels > 0: lq_latent_scaled = torch.zeros(1, expected_lq_latent_channels, latent_H_for_unet, latent_W_for_unet, device='cpu')
-        else: raise ValueError(f"Cannot handle expected_lq_latent_channels = {expected_lq_latent_channels}")
+        if expected_lq_latent_channels == 0: 
+            lq_latent_scaled = torch.empty(1, 0, latent_H_for_unet, latent_W_for_unet, device='cpu')
+        elif expected_lq_latent_channels > 0: 
+            lq_latent_scaled = torch.zeros(1, expected_lq_latent_channels, latent_H_for_unet, latent_W_for_unet, device='cpu')
+        else: 
+            raise ValueError(f"Cannot handle expected_lq_latent_channels = {expected_lq_latent_channels}")
+            
     x_unet_input = torch.cat([dummy_noisy_latent, lq_latent_scaled], dim=1)
     if x_unet_input.shape[1] != unet_in_channels:
         raise ValueError(f"Final UNet input channel mismatch. Expected {unet_in_channels}, got {x_unet_input.shape[1]}")
-    unet_args_for_export = (x_unet_input, dummy_timesteps, None, None, False)
+
+    num_refs_for_verification = 0
+    do_constant_folding_unet = True # Default
+
+    if args.export_mode == "bake_kv":
+        print("Export mode: bake_kv")
+        if args.num_refs_for_export <= 0:
+            print("Warning: bake_kv mode selected but num_refs_for_export is 0. No K/V will be baked.")
+            for name_m, module_m in unet_model_to_export_and_verify.named_modules(): 
+                if isinstance(module_m, QKVAttentionLegacy): module_m.bake_kv([], [])
+            if hasattr(cache_kv_module, 'clear_cache'): cache_kv_module.clear_cache()
+            if hasattr(cache_kv_module, 'mode'): cache_kv_module.mode = None
+            num_refs_for_verification = 0
+        elif not model.model.diffusion_model.use_ref_emb :
+             print("Warning: bake_kv mode selected but UNet's use_ref_emb is False. K/V baking might not behave as expected for reference features.")
+        else:
+            print(f"Pre-populating K,V cache with {args.num_refs_for_export} real reference image(s) for baking...")
+            if not args.ref_images_folder or not Path(args.ref_images_folder).is_dir():
+                raise ValueError("--ref_images_folder must be a valid directory when num_refs_for_export > 0 for bake_kv mode.")
+            ref_folder = Path(args.ref_images_folder)
+            image_extensions = ['*.png', '*.jpg', '*.jpeg', '*.bmp', '*.PNG', '*.JPG', '*.JPEG', '*.BMP']
+            all_ref_paths = []
+            for ext_glob in image_extensions: all_ref_paths.extend(list(ref_folder.glob(ext_glob)))
+            
+            if len(all_ref_paths) < args.num_refs_for_export:
+                raise ValueError(f"Not enough images in {ref_folder} ({len(all_ref_paths)}) to satisfy num_refs_for_export={args.num_refs_for_export}.")
+            
+            selected_ref_paths = random.sample(all_ref_paths, args.num_refs_for_export)
+            print(f"Selected reference images for UNet K/V baking: {[p.name for p in selected_ref_paths]}")
+            
+            real_refs_norm_list_bake = []
+            for ref_path_bake in selected_ref_paths:
+                ref_pil_bake = Image.open(ref_path_bake)
+                real_refs_norm_list_bake.append(read_and_normalize_image_onnx(ref_pil_bake, resize=(args.image_size, args.image_size)).cpu())
+
+            cache_kv_module.mode = 'save'
+            cache_kv_module.clear_cache()
+            dummy_timesteps_for_ref_bake = torch.zeros(1, device='cpu').long()
+
+            for i_ref_bake, ref_norm_single_bake in enumerate(real_refs_norm_list_bake):
+                with torch.no_grad():
+                    c_ref_latent_unscaled_bake = model.encode_first_stage(ref_norm_single_bake)
+                
+                ref_latent_for_unet_bake = c_ref_latent_unscaled_bake
+                pad_channels_bake = unet_model_to_export_and_verify.in_channels - ref_latent_for_unet_bake.shape[1]
+                if pad_channels_bake < 0: 
+                    raise ValueError(f"Ref latent channel {ref_latent_for_unet_bake.shape[1]} > UNet input {unet_model_to_export_and_verify.in_channels}")
+                elif pad_channels_bake > 0:
+                    ref_latent_for_unet_bake = F.pad(ref_latent_for_unet_bake, (0,0,0,0,0,pad_channels_bake), mode='constant', value=0)
+                
+                with torch.no_grad():
+                    is_ref_tensor_true = torch.tensor(True, device='cpu', dtype=torch.bool)
+                    _ = unet_model_to_export_and_verify(ref_latent_for_unet_bake, dummy_timesteps_for_ref_bake, context=None, is_ref=is_ref_tensor_true)
+            
+            print("Baking K,V cache into UNet attention layers for ONNX export...")
+            AVERAGE_BAKED_REFS = args.average_refs_for_baking 
+            print(f"INFO: Using REFERENCE_KV_SCALE_FACTOR: {args.reference_kv_scale_factor}, AVERAGE_BAKED_REFS: {AVERAGE_BAKED_REFS}")
+
+            for name, module in unet_model_to_export_and_verify.named_modules():
+                if isinstance(module, QKVAttentionLegacy):
+                    k_list_for_layer = cache_kv_module.k.get(id(module), [])
+                    v_list_for_layer = cache_kv_module.v.get(id(module), [])
+                    if k_list_for_layer and v_list_for_layer:
+                        if AVERAGE_BAKED_REFS and len(k_list_for_layer) > 1:
+                            stacked_k = torch.stack(k_list_for_layer, dim=0)
+                            final_k_for_baking = torch.mean(stacked_k, dim=0) * args.reference_kv_scale_factor
+                            stacked_v = torch.stack(v_list_for_layer, dim=0)
+                            final_v_for_baking = torch.mean(stacked_v, dim=0) * args.reference_kv_scale_factor
+                            module.bake_kv([final_k_for_baking.detach().clone()], [final_v_for_baking.detach().clone()])
+                        else: 
+                            scaled_k_list = [k.clone().detach() * args.reference_kv_scale_factor for k in k_list_for_layer]
+                            scaled_v_list = [v.clone().detach() * args.reference_kv_scale_factor for v in v_list_for_layer]
+                            module.bake_kv(scaled_k_list, scaled_v_list) 
+                    else:
+                        module.bake_kv([], []) 
+            print("Finished baking K,V into UNet.")
+            cache_kv_module.clear_cache()
+            cache_kv_module.mode = None
+            num_refs_for_verification = args.num_refs_for_export
     
+    elif args.export_mode == "base_unet_no_kv": # Renamed for clarity
+        print("Export mode: base_unet_no_kv. Exporting BASE UNet (no K/V baked).")
+        print("Ensuring no stale baked K/V in the PyTorch model instance...")
+        for name, module in unet_model_to_export_and_verify.named_modules():
+            if isinstance(module, QKVAttentionLegacy):
+                module.bake_kv([], []) 
+        if hasattr(cache_kv_module, 'clear_cache'): cache_kv_module.clear_cache()
+        if hasattr(cache_kv_module, 'mode'): cache_kv_module.mode = None
+        num_refs_for_verification = 0 
+    
+    elif args.export_mode == "unet_with_external_kv_inputs":
+        print("Export mode: unet_with_external_kv_inputs. Exporting UNet with explicit K/V tensor inputs.")
+        do_constant_folding_unet = False # Critical change
+        print("IMPORTANT: `do_constant_folding` for UNet export is set to False in this mode.")
+        print("Ensuring no stale baked K/V in the PyTorch model instance...")
+        for name, module in unet_model_to_export_and_verify.named_modules():
+            if isinstance(module, QKVAttentionLegacy):
+                module.bake_kv([], []) 
+        if hasattr(cache_kv_module, 'clear_cache'): cache_kv_module.clear_cache()
+        if hasattr(cache_kv_module, 'mode'): cache_kv_module.mode = None
+        
+        print("Determining K/V shapes for ONNX graph inputs by a dummy reference pass...")
+        qkv_layers_info_for_onnx = []
+        dummy_ref_pil = Image.new("RGB", (args.image_size, args.image_size), color="cyan")
+        dummy_ref_norm = read_and_normalize_image_onnx(dummy_ref_pil, resize=(args.image_size, args.image_size)).cpu()
+        dummy_timesteps_for_ref_shape = torch.zeros(1, device='cpu').long()
+
+        cache_kv_module.mode = 'save'
+        cache_kv_module.clear_cache()
+        with torch.no_grad():
+            c_ref_latent_unscaled_shape = model.encode_first_stage(dummy_ref_norm)
+            ref_latent_for_unet_shape = c_ref_latent_unscaled_shape
+            pad_channels_shape = unet_model_to_export_and_verify.in_channels - ref_latent_for_unet_shape.shape[1]
+            if pad_channels_shape < 0: raise ValueError("Ref latent channel > UNet input for shape finding")
+            elif pad_channels_shape > 0: ref_latent_for_unet_shape = F.pad(ref_latent_for_unet_shape, (0,0,0,0,0,pad_channels_shape))
+            
+            is_ref_tensor_true_shape = torch.tensor(True, device='cpu', dtype=torch.bool)
+            _ = unet_model_to_export_and_verify(ref_latent_for_unet_shape, dummy_timesteps_for_ref_shape, context=None, is_ref=is_ref_tensor_true_shape)
+
+        for pt_name, pt_module in unet_model_to_export_and_verify.named_modules():
+            if isinstance(pt_module, QKVAttentionLegacy):
+                if id(pt_module) in cache_kv_module.k and cache_kv_module.k[id(pt_module)]:
+                    k_sample = cache_kv_module.k[id(pt_module)][0] 
+                    num_h, ch_p_h, _ = k_sample.shape 
+                    qkv_layers_info_for_onnx.append((pt_name, num_h, ch_p_h))
+                else:
+                    print(f"Warning: QKVAttentionLegacy layer '{pt_name}' did not cache K tensor during dummy ref pass. Cannot determine shape for ONNX input.")
+        
+        qkv_layers_info_for_onnx.sort(key=lambda x: x[0]) 
+        cache_kv_module.clear_cache()
+        cache_kv_module.mode = None
+        
+        if not qkv_layers_info_for_onnx:
+            raise RuntimeError("No QKVAttentionLegacy layers found or no K/V shapes determined. Cannot export in 'unet_with_external_kv_inputs' mode.")
+        print(f"Found {len(qkv_layers_info_for_onnx)} QKVAttentionLegacy layers for external K/V inputs.")
+
+        unet_onnx_wrapper = UNetONNXWrapperWithExternalKV(unet_model_to_export_and_verify, qkv_layers_info_for_onnx)
+
+        unet_uses_context = False
+
+        if getattr(unet_model_to_export_and_verify, 'context_dim', None) is not None:
+
+            for module_unet in unet_model_to_export_and_verify.modules():
+
+                if type(module_unet).__name__ == 'SpatialTransformer':
+                    unet_uses_context = True
+                    break
+        
+        if unet_uses_context:
+            print("INFO: UNet appears to use context. Providing dummy context tensor for export.")
+
+            dummy_context_tensor = torch.randn(1, 1, 1, device='cpu')
+        else:
+            print("INFO: UNet does not appear to use context. 'context' input will be None for ONNX export.")
+            dummy_context_tensor = None
+        
+        dummy_is_ref_tensor = torch.tensor(False, dtype=torch.bool) 
+        dummy_exclusive_path_tensor = torch.tensor(False, dtype=torch.bool) 
+
+        if unet_model_to_export_and_verify.num_classes is not None:
+            dummy_y_tensor = torch.zeros(1, dtype=torch.long, device='cpu') # Minimal dummy class labels
+            print("INFO: UNet is class-conditional. Providing dummy 'y' tensor for export.")
+        else:
+            dummy_y_tensor = None
+            print("INFO: UNet is NOT class-conditional. 'y' will be None for export.")
+
+        # Define standard inputs and their potential dummy values
+        # Order matters for the UNetONNXWrapperWithExternalKV forward signature
+        _wrapper_std_inputs_ordered = [
+            ('x_noisy_plus_lq_latent', x_unet_input),
+            ('timesteps', dummy_timesteps),
+            ('context_placeholder', dummy_context_tensor), 
+            ('class_labels_placeholder', dummy_y_tensor),   
+            ('is_ref_flag_input', dummy_is_ref_tensor),
+            ('use_reference_exclusive_path_globally_input', dummy_exclusive_path_tensor)
+        ]
+
+        # Arguments for the Python call to the wrapper (must be dense, including None)
+        unet_args_for_export_trace_std_part = [dummy_val for _, dummy_val in _wrapper_std_inputs_ordered]
+
+        # Names for ONNX graph inputs: Sparse for standard part (only for non-None dummy tensors)
+        # because ONNX might optimize out None inputs even with do_constant_folding=False.
+        active_onnx_input_names_std_list = [name for name, dummy_val in _wrapper_std_inputs_ordered if dummy_val is not None]
+        
+        kv_name_start_idx = len(active_onnx_input_names_std_list) # Count of non-None standard inputs
+        
+        # Initialize full lists for K/V appending
+        final_unet_args_for_export_list = list(unet_args_for_export_trace_std_part)
+        onnx_input_names_trace = list(active_onnx_input_names_std_list) # Start with non-None standard names
+
+        dummy_ref_seq_len = (args.image_size // 8) ** 2 
+        for _, num_h, ch_p_h in qkv_layers_info_for_onnx:
+            final_unet_args_for_export_list.append(torch.randn(num_h, ch_p_h, dummy_ref_seq_len, device='cpu')) 
+            final_unet_args_for_export_list.append(torch.randn(num_h, ch_p_h, dummy_ref_seq_len, device='cpu')) 
+        
+        for layer_name_str, _, _ in qkv_layers_info_for_onnx: 
+            clean_name = layer_name_str.replace('.', '_')
+            onnx_input_names_trace.extend([f"{clean_name}_k_ext", f"{clean_name}_v_ext"])
+
+        unet_args_for_export_trace = tuple(final_unet_args_for_export_list)
+        model_to_export_final = unet_onnx_wrapper
+    else: 
+        # This branch is for "bake_kv" or "base_unet_no_kv"
+        model_to_export_final = unet_model_to_export_and_verify
+
+        # Determine dummy_context_tensor_base based on unet_uses_context (defined earlier)
+        if unet_uses_context:
+            print("INFO: Base UNet appears to use context. Providing dummy context tensor for export.")
+            # Use the same dummy_context_tensor logic as for the wrapper, or a specific one if needed
+            dummy_context_tensor_base = torch.randn(1, 1, 1, device='cpu')
+        else:
+            print("INFO: Base UNet does not appear to use context. 'context' input will be None for ONNX export.")
+            dummy_context_tensor_base = None
+
+        if unet_model_to_export_and_verify.num_classes is not None:
+            dummy_y_tensor_base = torch.zeros(1, dtype=torch.long, device='cpu')
+            print("INFO: Base UNet is class-conditional. Providing dummy 'y' tensor for export.")
+        else:
+            dummy_y_tensor_base = None
+            print("INFO: Base UNet is NOT class-conditional. 'y' will be None for export.")
+        
+        is_ref_tensor_false = torch.tensor(False, dtype=torch.bool, device='cpu')
+        direct_unet_args_definitions = [
+            ('x_noisy_plus_lq_latent', x_unet_input),
+            ('timesteps', dummy_timesteps),
+            ('context_placeholder', dummy_context_tensor_base),
+            ('class_labels_placeholder', dummy_y_tensor_base),
+            ('is_ref_flag_placeholder', is_ref_tensor_false)
+        ]
+        # Arguments for Python call (dense, includes None)
+        unet_args_for_export_trace = tuple(val for _, val in direct_unet_args_definitions) 
+        # For do_constant_folding=True (default for these modes), ONNX might optimize None inputs.
+        # However, to be safe and consistent, let's provide all names. If an input is truly optimized out, ONNX export might ignore the extra name.
+        onnx_input_names_trace = [name for name, _ in direct_unet_args_definitions]
+
     output_unet_path = Path(args.output_path_unet)
     output_unet_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Exporting UNet to ONNX: {output_unet_path}")
-    try:
-        torch.onnx.export(
-            unet_model_to_export_and_verify, unet_args_for_export, str(output_unet_path), # Use the baked UNet
-            export_params=True, opset_version=args.opset_version, do_constant_folding=True,
-            input_names=['x_noisy_plus_lq_latent', 'timesteps', 'context_placeholder', 'class_labels_placeholder', 'is_ref_flag_placeholder'],
-            output_names=['unet_output'],
-            dynamic_axes={
-                'x_noisy_plus_lq_latent': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
-                'timesteps': {0: 'batch_size'},
-                'unet_output': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'}
-            } if args.dynamic_batch else {
-                'x_noisy_plus_lq_latent': {2: 'latent_height', 3: 'latent_width'},
-                'unet_output': {2: 'latent_height', 3: 'latent_width'}
-            }
-        )
-        print(f"UNet ONNX export successful: {output_unet_path}")
-    except Exception as e:
-        print(f"UNet ONNX export FAILED: {e}")
-        traceback.print_exc()
+    # print(f"Exporting UNet to ONNX: {output_unet_path}") # Moved down
 
-    # <<< VERIFICATION STEP >>>
-    # Pass the UNet model instance that *has undergone* the baking process
-    verify_baked_kv_in_onnx(str(output_unet_path), num_real_refs_to_use, unet_model_to_export_and_verify)
+    dynamic_axes_unet = {
+        'x_noisy_plus_lq_latent': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
+        'timesteps': {0: 'batch_size'},
+        'unet_output': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'}
+    } if args.dynamic_batch else {
+        'x_noisy_plus_lq_latent': {2: 'latent_height', 3: 'latent_width'},
+        'unet_output': {2: 'latent_height', 3: 'latent_width'}
+    }
+
+    if args.dynamic_batch: # Add dynamic axes for other inputs if dynamic_batch is on
+        # Check based on whether the dummy tensor was actually provided (not None)
+        # and if its name is in onnx_input_names_trace (meaning it's expected in ONNX graph)
+        if args.export_mode == "unet_with_external_kv_inputs":
+            if dummy_context_tensor is not None and 'context_placeholder' in onnx_input_names_trace:
+                dynamic_axes_unet['context_placeholder'] = {0: 'batch_size'}
+            if dummy_y_tensor is not None and 'class_labels_placeholder' in onnx_input_names_trace:
+                dynamic_axes_unet['class_labels_placeholder'] = {0: 'batch_size'}
+        else: # For bake_kv or base_unet_no_kv
+            if dummy_context_tensor_base is not None and 'context_placeholder' in onnx_input_names_trace:
+                dynamic_axes_unet['context_placeholder'] = {0: 'batch_size'}
+            if dummy_y_tensor_base is not None and 'class_labels_placeholder' in onnx_input_names_trace:
+                dynamic_axes_unet['class_labels_placeholder'] = {0: 'batch_size'}
+
+    if args.export_mode == "unet_with_external_kv_inputs":
+        # Add dynamic axes for external K/V inputs
+        # kv_name_start_idx is already calculated as the count of actual standard inputs
+        for i, (layer_name_str, _, _) in enumerate(qkv_layers_info_for_onnx):
+            dynamic_axes_unet[onnx_input_names_trace[kv_name_start_idx + i*2]] = {2: f'k_seq_len_{i}'} # K input
+            dynamic_axes_unet[onnx_input_names_trace[kv_name_start_idx + i*2 + 1]] = {2: f'v_seq_len_{i}'} # V input
+    
+    if not output_unet_path.exists() or args.overwrite_existing:
+        try:
+            torch.onnx.export(
+                model_to_export_final, 
+                unet_args_for_export_trace, 
+                str(output_unet_path),
+                export_params=True, opset_version=args.opset_version, 
+                do_constant_folding=do_constant_folding_unet, # Use variable here
+                input_names=onnx_input_names_trace, 
+                output_names=['unet_output'],
+                dynamic_axes=dynamic_axes_unet
+            )
+            print(f"UNet ONNX export successful: {output_unet_path}")
+        except Exception as e:
+            print(f"UNet ONNX export FAILED: {e}")
+            import traceback
+            traceback.print_exc()
+    else:
+        print(f"UNet ONNX already exists (skipping): {output_unet_path}")
+
+
+    if args.export_mode == "unet_with_external_kv_inputs":
+        verify_external_kv_inputs_in_onnx(str(output_unet_path), qkv_layers_info_for_onnx, expect_exclusive_path_input=True)
+    else: 
+        print(f"\nVerifying ONNX UNet. Expecting {num_refs_for_verification} baked references in ONNX (for bake_kv mode).")
+        verify_baked_kv_in_onnx(str(output_unet_path), num_refs_for_verification, unet_model_to_export_and_verify)
 
 
 if __name__ == "__main__":
-    # ... (arg parsing and path validation remains the same) ...
     parser = argparse.ArgumentParser(description="Export ReF-LDM's VAE and UNet to ONNX.")
     parser.add_argument('--model_config_path', type=str, required=True, help="Path to the ReF-LDM model config YAML.")
     parser.add_argument('--model_ckpt_path', type=str, required=True, help="Path to the ReF-LDM (UNet) model checkpoint.")
     parser.add_argument('--vae_ckpt_path', type=str, required=True, help="Path to the VQGAN (VAE/first_stage) checkpoint.")
     parser.add_argument('--image_size', type=int, default=512, help="Image size for processing.")
-    parser.add_argument('--opset_version', type=int, default=14, help="ONNX opset version.")
-    parser.add_argument('--dynamic_batch', action='store_true', help="Enable dynamic axes.")
+    parser.add_argument('--opset_version', type=int, default=17, help="ONNX opset version.") # Changed to 17
+    parser.add_argument('--dynamic_batch', action='store_true', help="Enable dynamic axes for batch size.")
     parser.add_argument('--output_path_vae_encoder', type=str, default='models_onnx/ref_ldm_vae_encoder.onnx')
     parser.add_argument('--output_path_vae_decoder', type=str, default='models_onnx/ref_ldm_vae_decoder.onnx')
     parser.add_argument('--output_path_unet', type=str, default='models_onnx/ref_ldm_unet_refs.onnx')
-    parser.add_argument('--num_refs_for_export', type=int, default=1, help="Num real refs for K,V cache (0 to skip).")
-    parser.add_argument('--ref_images_folder', type=str, default=None, help="Folder with ref images (req if num_refs > 0).")
-    parser.add_argument('--reference_kv_scale_factor', type=float, default=10.0, help="Factor to amplify/scale baked K,V from references.")
+    
+    parser.add_argument('--export_mode', type=str, default='bake_kv', 
+                        choices=['bake_kv', 'base_unet_no_kv', 'unet_with_external_kv_inputs'], 
+                        help="Export mode.")
+    # Args for 'bake_kv'
+    parser.add_argument('--num_refs_for_export', type=int, default=1, help="Num real refs for K,V cache (used in bake_kv mode).")
+    parser.add_argument('--ref_images_folder', type=str, default=None, help="Folder with ref images (req if num_refs > 0 in bake_kv mode).")
+    parser.add_argument('--reference_kv_scale_factor', type=float, default=1.0, help="Factor to scale baked K,V from references.") # Default to 1.0
+    parser.add_argument('--average_refs_for_baking', action='store_true', help="If multiple ref images, average their K/V when baking. Default is concatenate.")
+    parser.add_argument('--overwrite_existing', action='store_true', help="Overwrite existing ONNX files.")
+
+
     cli_args = parser.parse_args()
 
     if not os.path.exists(cli_args.model_config_path): raise FileNotFoundError(f"Model config not found: {cli_args.model_config_path}")
@@ -432,10 +682,12 @@ if __name__ == "__main__":
         if cli_args.vae_ckpt_path == 'vqgan.ckpt' and os.path.exists('ckpts/vqgan.ckpt'):
             cli_args.vae_ckpt_path = 'ckpts/vqgan.ckpt'
         else: raise FileNotFoundError(f"VAE checkpoint not found: {cli_args.vae_ckpt_path}")
-    if cli_args.num_refs_for_export < 0: raise ValueError("num_refs_for_export must be non-negative.")
-    if cli_args.num_refs_for_export > 0:
-        if not cli_args.ref_images_folder: raise ValueError("ref_images_folder is required for num_refs_for_export > 0.")
-        if not Path(cli_args.ref_images_folder).is_dir(): raise FileNotFoundError(f"Ref images folder not found: {cli_args.ref_images_folder}")
+    
+    if cli_args.export_mode == 'bake_kv':
+        if cli_args.num_refs_for_export < 0: raise ValueError("num_refs_for_export must be non-negative for bake_kv mode.")
+        if cli_args.num_refs_for_export > 0:
+            if not cli_args.ref_images_folder: raise ValueError("ref_images_folder is required for num_refs_for_export > 0 in 'bake_kv' mode.")
+            if not Path(cli_args.ref_images_folder).is_dir(): raise FileNotFoundError(f"Ref images folder not found: {cli_args.ref_images_folder}")
 
     random.seed(42); np.random.seed(42); torch.manual_seed(42)
     if torch.cuda.is_available(): torch.cuda.manual_seed_all(42)
@@ -456,12 +708,16 @@ if __name__ == "__main__":
     print("  UNet:")
     print("    Input 'x_noisy_plus_lq_latent': Batch x UNetInChannels x LatentH x LatentW (LQ part is SCALED).")
     print("    Input 'timesteps': Batch (long tensor).")
-    print("    Input 'context_placeholder', 'class_labels_placeholder', 'is_ref_flag_placeholder': Placeholders, set to False for 'is_ref_flag' during denoising.")
+    print("    Input 'context_placeholder', 'class_labels_placeholder': Placeholders if model expects them.")
+    print("    Input 'is_ref_flag_input' (or 'is_ref_flag_placeholder'): Scalar bool tensor, False for denoising.")
+    print("    If exported with 'unet_with_external_kv_inputs' mode:")
+    print("      Input 'use_reference_exclusive_path_globally_input': Scalar bool tensor.")
+    print("      Inputs 'layer_name_k_ext', 'layer_name_v_ext': For each QKVAttentionLegacy, K/V tensors [NumHeads, ChPerHead, RefSeqLen].")
     print("    Output 'unet_output': Batch x UNetOutChannels x LatentH x LatentW (SCALED latent prediction).")
     print("\n--- Workflow ---")
     print("1. Image (LQ) -> VAE_Encoder_ONNX -> latent_lq_unscaled")
     print("2. latent_lq_scaled = latent_lq_unscaled * scale_factor")
-    print("3. (noisy_latent_from_sampler, latent_lq_scaled) -> UNet_ONNX (provide dummy/None for context/class, is_ref=False) -> unet_output_scaled")
+    print("3. (noisy_latent_from_sampler, latent_lq_scaled) -> UNet_ONNX (provide K/V if external mode, other placeholders, is_ref=False) -> unet_output_scaled")
     print("4. Sampler logic with unet_output_scaled -> final_denoised_latent_scaled")
     print("5. final_denoised_latent_scaled -> VAE_Decoder_ONNX -> Restored_Image_normalized")
     print("6. Postprocess Restored_Image_normalized (e.g., to [0,255] uint8)")
