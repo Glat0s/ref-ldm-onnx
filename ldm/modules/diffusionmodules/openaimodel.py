@@ -335,7 +335,11 @@ class QKVAttentionLegacy(nn.Module):
         # For ONNX export, is_ref_pass will be torch.tensor(False).
         # We need to be careful if TorchScript tries to trace this due to Optional[Tensor].
         # Using `if is_ref_pass == torch.tensor(True, ...)` for explicit comparison.
-        if is_ref_pass == torch.tensor(True, device=is_ref_pass.device, dtype=torch.bool): # Tensor comparison
+        # For ONNX `If` node generation, use the tensor directly in the `if` condition.
+        # Add a trivial operation to ensure the input tensor is used in the graph to prevent pruning.
+        q_input = q_input + 0.0 * is_ref_pass.float() # Ensure is_ref_pass is used
+
+        if is_ref_pass: # Direct use of scalar boolean tensor for ONNX If op
             if hasattr(cache_kv, 'mode') and cache_kv.mode == 'save':
                 k_to_cache = k_input_from_latent.detach().clone()
                 v_to_cache = v_input_from_latent.detach().clone()
@@ -343,8 +347,9 @@ class QKVAttentionLegacy(nn.Module):
                 if id(self) not in cache_kv.v: cache_kv.v[id(self)] = []
                 cache_kv.k[id(self)].append(k_to_cache)
                 cache_kv.v[id(self)].append(v_to_cache)
-            # final_k, final_v already set to k_input_from_latent, v_input_from_latent for self-attention on ref
+            # For 'save' pass (K/V generation), final_k and final_v remain k_input_from_latent, v_input_from_latent (self-attention on ref)
         else: # Denoising pass (is_ref_pass is False)
+            q_input = q_input + 0.0 * use_reference_exclusive_path.float() # Ensure use_reference_exclusive_path is used
             has_reference_kv_available = False
             ref_k_to_use, ref_v_to_use = None, None
 
@@ -363,11 +368,11 @@ class QKVAttentionLegacy(nn.Module):
                 # To make this branch dynamically for ONNX, use torch.where.
                 # If True: final_k = ref_k_to_use
                 # If False: final_k = cat(k_input_from_latent, ref_k_to_use)
-                # This is complex because cat changes shape.
+                # This is complex because cat changes shape, which torch.where doesn't handle easily.
                 # The Python `if` will bake one path. With do_constant_folding=False, the input flag
                 # will be in ONNX graph, but this QKVAttentionLegacy node will not use it dynamically.
                 # This means the ONNX model will always behave as if use_reference_exclusive_path was its trace-time value.
-                if use_reference_exclusive_path == torch.tensor(True, device=use_reference_exclusive_path.device, dtype=torch.bool):
+                if use_reference_exclusive_path: # Direct use of scalar boolean tensor
                     final_k, final_v = ref_k_to_use, ref_v_to_use
                 else:
                     final_k = th.cat([k_input_from_latent, ref_k_to_use], dim=-1)

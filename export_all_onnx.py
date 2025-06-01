@@ -653,7 +653,7 @@ if __name__ == "__main__":
     parser.add_argument('--model_config_path', type=str, required=True, help="Path to the ReF-LDM model config YAML.")
     parser.add_argument('--model_ckpt_path', type=str, required=True, help="Path to the ReF-LDM (UNet) model checkpoint.")
     parser.add_argument('--vae_ckpt_path', type=str, required=True, help="Path to the VQGAN (VAE/first_stage) checkpoint.")
-    parser.add_argument('--image_size', type=int, default=512, help="Image size for processing.")
+    parser.add_argument('--image_size', type=int, default=512, help="Image size for processing (square images assumed).")
     parser.add_argument('--opset_version', type=int, default=17, help="ONNX opset version.") # Changed to 17
     parser.add_argument('--dynamic_batch', action='store_true', help="Enable dynamic axes for batch size.")
     parser.add_argument('--output_path_vae_encoder', type=str, default='models_onnx/ref_ldm_vae_encoder.onnx')
@@ -666,7 +666,7 @@ if __name__ == "__main__":
     # Args for 'bake_kv'
     parser.add_argument('--num_refs_for_export', type=int, default=1, help="Num real refs for K,V cache (used in bake_kv mode).")
     parser.add_argument('--ref_images_folder', type=str, default=None, help="Folder with ref images (req if num_refs > 0 in bake_kv mode).")
-    parser.add_argument('--reference_kv_scale_factor', type=float, default=1.0, help="Factor to scale baked K,V from references.") # Default to 1.0
+    parser.add_argument('--reference_kv_scale_factor', type=float, default=1.0, help="Factor to scale baked K,V from references (bake_kv mode) or extracted K/V (external_kv mode, applied during K/V extraction)..")
     parser.add_argument('--average_refs_for_baking', action='store_true', help="If multiple ref images, average their K/V when baking. Default is concatenate.")
     parser.add_argument('--overwrite_existing', action='store_true', help="Overwrite existing ONNX files.")
 
@@ -684,10 +684,12 @@ if __name__ == "__main__":
         else: raise FileNotFoundError(f"VAE checkpoint not found: {cli_args.vae_ckpt_path}")
     
     if cli_args.export_mode == 'bake_kv':
-        if cli_args.num_refs_for_export < 0: raise ValueError("num_refs_for_export must be non-negative for bake_kv mode.")
+        if cli_args.num_refs_for_export < 0: raise ValueError("--num_refs_for_export must be non-negative for bake_kv mode.")
         if cli_args.num_refs_for_export > 0:
             if not cli_args.ref_images_folder: raise ValueError("ref_images_folder is required for num_refs_for_export > 0 in 'bake_kv' mode.")
             if not Path(cli_args.ref_images_folder).is_dir(): raise FileNotFoundError(f"Ref images folder not found: {cli_args.ref_images_folder}")
+    elif cli_args.export_mode == 'unet_with_external_kv_inputs':
+        if cli_args.num_refs_for_export != 0: print("Warning: --num_refs_for_export is not used in 'unet_with_external_kv_inputs' mode. Set to 0 to avoid confusion.")
 
     random.seed(42); np.random.seed(42); torch.manual_seed(42)
     if torch.cuda.is_available(): torch.cuda.manual_seed_all(42)
