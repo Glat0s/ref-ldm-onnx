@@ -300,7 +300,7 @@ class QKVAttentionLegacy(nn.Module):
         self.register_buffer('baked_v', concatenated_v, persistent=True)
 
     def forward(self, qkv: th.Tensor, external_k: Optional[th.Tensor]=None, external_v: Optional[th.Tensor]=None,
-                use_reference_exclusive_path: Optional[th.Tensor] = None, 
+                use_reference_exclusive_path: Optional[th.Tensor] = None,
                 is_ref_pass: Optional[th.Tensor] = None) -> th.Tensor:
         
         # Ensure flags are tensors and default to False if None
@@ -349,29 +349,27 @@ class QKVAttentionLegacy(nn.Module):
                 cache_kv.v[id(self)].append(v_to_cache)
             # For 'save' pass (K/V generation), final_k and final_v remain k_input_from_latent, v_input_from_latent (self-attention on ref)
         else: # Denoising pass (is_ref_pass is False)
-            q_input = q_input + 0.0 * use_reference_exclusive_path.float() # Ensure use_reference_exclusive_path is used
+            q_input = q_input + 0.0 * use_reference_exclusive_path.float()
             has_reference_kv_available = False
             ref_k_to_use, ref_v_to_use = None, None
 
             if external_k is not None and external_v is not None:
+                # external_k/v are now (B, H, C_h, L_ref)
                 has_reference_kv_available = True
-                # external_k/v are [n_heads, ch_per_head, T_ref_len]. Repeat for batch.
-                ref_k_to_use = external_k.repeat(actual_batch_size, 1, 1).to(q_input.device)
-                ref_v_to_use = external_v.repeat(actual_batch_size, 1, 1).to(q_input.device)
-            elif self.baked_k is not None and self.baked_v is not None: 
+                # Reshape to (B*H, C_h, L_ref) to match q_input's head dimension
+                ref_k_to_use = external_k.reshape(actual_batch_size * self.n_heads, ch_per_head, -1).to(q_input.device)
+                ref_v_to_use = external_v.reshape(actual_batch_size * self.n_heads, ch_per_head, -1).to(q_input.device)
+
+            elif self.baked_k is not None and self.baked_v is not None:
+                # Baked K/V are (H, C_h, L_ref). They still need repeating if used.
+                # This path is not taken for 'unet_with_external_kv_inputs' mode.
                 has_reference_kv_available = True
+                # This repeat is okay if baked_k path is NOT dynamic batch for 'x'
                 ref_k_to_use = self.baked_k.repeat(actual_batch_size, 1, 1).to(q_input.device)
                 ref_v_to_use = self.baked_v.repeat(actual_batch_size, 1, 1).to(q_input.device)
 
+
             if has_reference_kv_available:
-                # use_reference_exclusive_path is a scalar boolean tensor.
-                # To make this branch dynamically for ONNX, use torch.where.
-                # If True: final_k = ref_k_to_use
-                # If False: final_k = cat(k_input_from_latent, ref_k_to_use)
-                # This is complex because cat changes shape, which torch.where doesn't handle easily.
-                # The Python `if` will bake one path. With do_constant_folding=False, the input flag
-                # will be in ONNX graph, but this QKVAttentionLegacy node will not use it dynamically.
-                # This means the ONNX model will always behave as if use_reference_exclusive_path was its trace-time value.
                 if use_reference_exclusive_path: # Direct use of scalar boolean tensor
                     final_k, final_v = ref_k_to_use, ref_v_to_use
                 else:

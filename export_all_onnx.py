@@ -537,20 +537,37 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         
         kv_name_start_idx = len(active_onnx_input_names_std_list) # Count of non-None standard inputs
         
-        # Initialize full lists for K/V appending
-        final_unet_args_for_export_list = list(unet_args_for_export_trace_std_part)
-        onnx_input_names_trace = list(active_onnx_input_names_std_list) # Start with non-None standard names
-
-        dummy_ref_seq_len = (args.image_size // 8) ** 2 
-        for _, num_h, ch_p_h in qkv_layers_info_for_onnx:
-            final_unet_args_for_export_list.append(torch.randn(num_h, ch_p_h, dummy_ref_seq_len, device='cpu')) 
-            final_unet_args_for_export_list.append(torch.randn(num_h, ch_p_h, dummy_ref_seq_len, device='cpu')) 
         
-        for layer_name_str, _, _ in qkv_layers_info_for_onnx: 
+        dummy_kv_inputs_for_trace = []
+        
+        # final_unet_args_for_export_list should use these batched dummies
+        final_unet_args_for_export_list = list(unet_args_for_export_trace_std_part) + dummy_kv_inputs_for_trace
+        unet_args_for_export_trace = tuple(final_unet_args_for_export_list)
+
+        # Corrected dummy K/V inputs creation:
+        dummy_trace_batch_size = 1 # As per your code, assuming x_unet_input is (1, C, H, W) for trace
+        dummy_ref_seq_len = (args.image_size // 8) ** 2
+
+        # When creating unet_args_for_export_trace:
+
+        for _, num_h, ch_p_h in qkv_layers_info_for_onnx:
+            # Add batch dimension to dummy K/V inputs
+            dummy_k = torch.randn(dummy_trace_batch_size, num_h, ch_p_h, dummy_ref_seq_len, device='cpu')
+            dummy_v = torch.randn(dummy_trace_batch_size, num_h, ch_p_h, dummy_ref_seq_len, device='cpu')
+            dummy_kv_inputs_for_trace.extend([dummy_k, dummy_v]) # Append EACH K/V pair INSIDE the loop
+
+        # Arguments for the Python call to the wrapper
+        unet_args_for_export_trace_std_part = [dummy_val for _, dummy_val in _wrapper_std_inputs_ordered]
+        final_unet_args_for_export_list = list(unet_args_for_export_trace_std_part) + dummy_kv_inputs_for_trace
+        unet_args_for_export_trace = tuple(final_unet_args_for_export_list)
+
+        # Names for ONNX graph inputs
+        active_onnx_input_names_std_list = [name for name, dummy_val in _wrapper_std_inputs_ordered if dummy_val is not None]
+        onnx_input_names_trace = list(active_onnx_input_names_std_list) # Start with non-None standard names
+        for layer_name_str, _, _ in qkv_layers_info_for_onnx:
             clean_name = layer_name_str.replace('.', '_')
             onnx_input_names_trace.extend([f"{clean_name}_k_ext", f"{clean_name}_v_ext"])
-
-        unet_args_for_export_trace = tuple(final_unet_args_for_export_list)
+        
         model_to_export_final = unet_onnx_wrapper
     else: 
         # This branch is for "bake_kv" or "base_unet_no_kv"
@@ -590,35 +607,53 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     output_unet_path.parent.mkdir(parents=True, exist_ok=True)
     # print(f"Exporting UNet to ONNX: {output_unet_path}") # Moved down
 
+    # Dynamic axes for UNet
     dynamic_axes_unet = {
         'x_noisy_plus_lq_latent': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
         'timesteps': {0: 'batch_size'},
         'unet_output': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'}
     } if args.dynamic_batch else {
-        'x_noisy_plus_lq_latent': {2: 'latent_height', 3: 'latent_width'},
-        'unet_output': {2: 'latent_height', 3: 'latent_width'}
+        'x_noisy_plus_lq_latent': {2: 'latent_height', 3: 'latent_width'}, # No batch dim if not dynamic_batch
+        'timesteps': {}, # No batch dim here either if not dynamic_batch
+        'unet_output': {2: 'latent_height', 3: 'latent_width'} # No batch dim
     }
 
-    if args.dynamic_batch: # Add dynamic axes for other inputs if dynamic_batch is on
-        # Check based on whether the dummy tensor was actually provided (not None)
-        # and if its name is in onnx_input_names_trace (meaning it's expected in ONNX graph)
-        if args.export_mode == "unet_with_external_kv_inputs":
-            if dummy_context_tensor is not None and 'context_placeholder' in onnx_input_names_trace:
-                dynamic_axes_unet['context_placeholder'] = {0: 'batch_size'}
-            if dummy_y_tensor is not None and 'class_labels_placeholder' in onnx_input_names_trace:
-                dynamic_axes_unet['class_labels_placeholder'] = {0: 'batch_size'}
-        else: # For bake_kv or base_unet_no_kv
-            if dummy_context_tensor_base is not None and 'context_placeholder' in onnx_input_names_trace:
-                dynamic_axes_unet['context_placeholder'] = {0: 'batch_size'}
-            if dummy_y_tensor_base is not None and 'class_labels_placeholder' in onnx_input_names_trace:
-                dynamic_axes_unet['class_labels_placeholder'] = {0: 'batch_size'}
-
-    if args.export_mode == "unet_with_external_kv_inputs":
-        # Add dynamic axes for external K/V inputs
-        # kv_name_start_idx is already calculated as the count of actual standard inputs
+    if args.dynamic_batch:
         for i, (layer_name_str, _, _) in enumerate(qkv_layers_info_for_onnx):
-            dynamic_axes_unet[onnx_input_names_trace[kv_name_start_idx + i*2]] = {2: f'k_seq_len_{i}'} # K input
-            dynamic_axes_unet[onnx_input_names_trace[kv_name_start_idx + i*2 + 1]] = {2: f'v_seq_len_{i}'} # V input
+            k_input_name = onnx_input_names_trace[kv_name_start_idx + i*2]
+            v_input_name = onnx_input_names_trace[kv_name_start_idx + i*2 + 1]
+            dynamic_axes_unet[k_input_name] = {0: 'batch_size', 3: f'k_seq_len_{i}'} # Add batch_size, dim 3 is seq_len
+            dynamic_axes_unet[v_input_name] = {0: 'batch_size', 3: f'v_seq_len_{i}'} # Add batch_size, dim 3 is seq_len
+    else: # If not dynamic batch, seq_len is still dynamic
+         for i, (layer_name_str, _, _) in enumerate(qkv_layers_info_for_onnx):
+            k_input_name = onnx_input_names_trace[kv_name_start_idx + i*2]
+            v_input_name = onnx_input_names_trace[kv_name_start_idx + i*2 + 1]
+            dynamic_axes_unet[k_input_name] = {3: f'k_seq_len_{i}'}
+            dynamic_axes_unet[v_input_name] = {3: f'v_seq_len_{i}'}
+
+    # Corrected dynamic axes for external K/V inputs:
+    if args.export_mode == "unet_with_external_kv_inputs":
+        # kv_name_start_idx was calculated based on active_onnx_input_names_std_list
+        # Ensure onnx_input_names_trace is correctly populated before this point
+        start_idx_for_kv_in_onnx_names = len(active_onnx_input_names_std_list)
+
+        for i, (layer_name_str, _, _) in enumerate(qkv_layers_info_for_onnx):
+            # Ensure the index is within bounds of onnx_input_names_trace
+            k_input_name_idx = start_idx_for_kv_in_onnx_names + i * 2
+            v_input_name_idx = start_idx_for_kv_in_onnx_names + i * 2 + 1
+
+            if k_input_name_idx < len(onnx_input_names_trace) and v_input_name_idx < len(onnx_input_names_trace):
+                k_input_name_in_trace = onnx_input_names_trace[k_input_name_idx]
+                v_input_name_in_trace = onnx_input_names_trace[v_input_name_idx]
+
+                if args.dynamic_batch:
+                    dynamic_axes_unet[k_input_name_in_trace] = {0: 'batch_size', 3: f'k_seq_len_{i}'} # Dim 3 is seq_len
+                    dynamic_axes_unet[v_input_name_in_trace] = {0: 'batch_size', 3: f'v_seq_len_{i}'} # Dim 3 is seq_len
+                else:
+                    dynamic_axes_unet[k_input_name_in_trace] = {3: f'k_seq_len_{i}'} # Seq_len is dim 3
+                    dynamic_axes_unet[v_input_name_in_trace] = {3: f'v_seq_len_{i}'} # Seq_len is dim 3
+            else:
+                print(f"Warning: Index out of bounds for onnx_input_names_trace when setting K/V dynamic axes. This may indicate an issue in constructing onnx_input_names_trace.")
     
     if not output_unet_path.exists() or args.overwrite_existing:
         try:
