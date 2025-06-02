@@ -506,9 +506,6 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         else:
             print("INFO: UNet does not appear to use context. 'context' input will be None for ONNX export.")
             dummy_context_tensor = None
-        
-        dummy_is_ref_tensor = torch.tensor(False, dtype=torch.bool) 
-        dummy_exclusive_path_tensor = torch.tensor(False, dtype=torch.bool) 
 
         if unet_model_to_export_and_verify.num_classes is not None:
             dummy_y_tensor = torch.zeros(1, dtype=torch.long, device='cpu') # Minimal dummy class labels
@@ -516,6 +513,10 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         else:
             dummy_y_tensor = None
             print("INFO: UNet is NOT class-conditional. 'y' will be None for export.")
+
+        # Ensure dummy flag inputs are 1D tensors with shape [1] to match trtexec profile :1
+        dummy_is_ref_tensor = torch.tensor([False], dtype=torch.bool) 
+        dummy_exclusive_path_tensor = torch.tensor([False], dtype=torch.bool) 
 
         # Define standard inputs and their potential dummy values
         # Order matters for the UNetONNXWrapperWithExternalKV forward signature
