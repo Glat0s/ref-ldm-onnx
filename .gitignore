@@ -5,3 +5,5 @@ build/
 src/clip
 onnx_models/
 models_onnx/
+tensorrt-engines/
+minimal_test_trt_cache/

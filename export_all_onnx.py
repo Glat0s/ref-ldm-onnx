@@ -19,6 +19,8 @@ import ldm.cache_kv as cache_kv_module
 
 import onnx
 from onnx import numpy_helper
+from onnx import helper, checker # Ensure checker is imported
+from onnx.tools import net_drawer
 
 # --- Helper Functions (remains the same) ---
 # ...
@@ -677,11 +679,80 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         print(f"UNet ONNX already exists (skipping): {output_unet_path}")
 
 
+    # --- Post-Export Verification and Graph Dumping for UNet ---
+    if Path(args.output_path_unet).exists():
+        print(f"\n--- Post-Export Sanity Checks for UNet ONNX: {args.output_path_unet} ---")
+        try:
+            onnx_model = onnx.load(str(args.output_path_unet))
+            print(f"  Successfully loaded {args.output_path_unet} with onnx.load().")
+
+            # 1. Basic ONNX Checker
+            try:
+                onnx.checker.check_model(onnx_model)
+                print("  ONNX model passed onnx.checker.check_model().")
+            except onnx.checker.ValidationError as e_check:
+                print(f"  ERROR: ONNX model FAILED onnx.checker.check_model(): {e_check}")
+            except Exception as e_generic_check:
+                print(f"  ERROR: An unexpected error occurred during onnx.checker.check_model(): {e_generic_check}")
+
+            # 1.1. Try Shape Inference
+            try:
+                inferred_model = onnx.shape_inference.infer_shapes(onnx_model)
+                onnx.checker.check_model(inferred_model) # Check the model again after shape inference
+                print("  ONNX model passed shape inference and subsequent check_model().")
+                # Optionally, save the model with inferred shapes if you want to inspect it
+                # inferred_model_path = Path(args.output_path_unet).with_suffix('.inferred.onnx')
+                # onnx.save(inferred_model, str(inferred_model_path))
+                # print(f"  Model with inferred shapes saved to: {inferred_model_path}")
+                del inferred_model
+            except Exception as e_infer:
+                print(f"  ERROR during onnx.shape_inference.infer_shapes() or subsequent check: {e_infer}")
+                # traceback.print_exc() # Potentially very verbose
+
+            # 2. Save graph as text for inspection
+            graph_txt_path = Path(args.output_path_unet).with_suffix('.graph.txt')
+            try:
+                with open(graph_txt_path, "w") as f:
+                    f.write(str(onnx_model.graph))
+                print(f"  ONNX graph saved to: {graph_txt_path}")
+            except Exception as e_graph_save:
+                print(f"  ERROR saving ONNX graph as text: {e_graph_save}")
+
+            # 3. Optional: Save graph as DOT file (requires graphviz)
+            # try:
+            #     dot_string = net_drawer.GetPydotGraph(onnx_model.graph, name=onnx_model.graph.name, rankdir="TB",
+            #                                           node_producer=net_drawer.GetOpNodeProducer("docstring"))
+            #     dot_path = Path(args.output_path_unet).with_suffix('.dot')
+            #     with open(dot_path, "w") as f:
+            #         f.write(dot_string.to_string())
+            #     print(f"  ONNX graph DOT representation saved to: {dot_path} (View with Graphviz)")
+            # except ImportError:
+            #     print("  Skipping DOT graph export: pydot or graphviz not found.")
+            # except Exception as e_dot:
+            #     print(f"  ERROR saving ONNX graph as DOT: {e_dot}")
+            
+            # 4. Log input/output node details from the loaded ONNX model
+            print("  Model Inputs from ONNX file:")
+            for input_tensor in onnx_model.graph.input:
+                shape = [str(dim.dim_value) if dim.HasField("dim_value") else dim.dim_param for dim in input_tensor.type.tensor_type.shape.dim]
+                print(f"    Name: {input_tensor.name}, Shape: {shape}, Type: {onnx.TensorProto.DataType.Name(input_tensor.type.tensor_type.elem_type)}")
+
+            print("  Model Outputs from ONNX file:")
+            for output_tensor in onnx_model.graph.output:
+                shape = [str(dim.dim_value) if dim.HasField("dim_value") else dim.dim_param for dim in output_tensor.type.tensor_type.shape.dim]
+                print(f"    Name: {output_tensor.name}, Shape: {shape}, Type: {onnx.TensorProto.DataType.Name(output_tensor.type.tensor_type.elem_type)}")
+
+
+        except Exception as e_load:
+            print(f"  ERROR: Could not load or process the exported ONNX file '{args.output_path_unet}' for post-export checks: {e_load}")
+            traceback.print_exc()
+        print(f"--- End of Post-Export Sanity Checks for UNet ONNX ---")
+
     if args.export_mode == "unet_with_external_kv_inputs":
-        verify_external_kv_inputs_in_onnx(str(output_unet_path), qkv_layers_info_for_onnx, expect_exclusive_path_input=True)
+        verify_external_kv_inputs_in_onnx(str(args.output_path_unet), qkv_layers_info_for_onnx, expect_exclusive_path_input=True)
     else: 
         print(f"\nVerifying ONNX UNet. Expecting {num_refs_for_verification} baked references in ONNX (for bake_kv mode).")
-        verify_baked_kv_in_onnx(str(output_unet_path), num_refs_for_verification, unet_model_to_export_and_verify)
+        verify_baked_kv_in_onnx(str(args.output_path_unet), num_refs_for_verification, unet_model_to_export_and_verify)
 
 
 if __name__ == "__main__":
