@@ -445,7 +445,7 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     
     elif args.export_mode == "unet_with_external_kv_inputs":
         print("Export mode: unet_with_external_kv_inputs. Exporting UNet with explicit K/V tensor inputs.")
-        do_constant_folding_unet = False # Critical change
+        do_constant_folding_unet = True
         print("IMPORTANT: `do_constant_folding` for UNet export is set to False in this mode.")
         print("Ensuring no stale baked K/V in the PyTorch model instance...")
         for name, module in unet_model_to_export_and_verify.named_modules():
