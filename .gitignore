@@ -7,3 +7,4 @@ onnx_models/
 models_onnx/
 tensorrt-engines/
 minimal_test_trt_cache/
+trt_analysis_results/

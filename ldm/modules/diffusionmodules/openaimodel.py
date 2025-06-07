@@ -275,18 +275,23 @@ def count_flops_attn(model, _x, y):
     matmul_ops = 2 * b * (num_spatial ** 2) * c
     model.total_ops += th.DoubleTensor([matmul_ops])
 
-
 class QKVAttentionLegacy(nn.Module):
-    n_heads: Final[int] 
+    n_heads: Final[int] # For TorchScript, ensures n_heads is treated as a constant attribute
 
     def __init__(self, n_heads):
         super().__init__()
         self.n_heads = n_heads 
+        # Use persistent=False for baked_k/v if they are indeed meant to be temporary/non-state_dict
+        # For bake_kv export mode, they are effectively part of the model state, so persistent=True might be
+        # more appropriate if we were saving the PyTorch model *after* baking.
+        # However, for ONNX export, these are read and then exported as constants if bake_kv mode,
+        # or not used if external_kv mode. So, non-persistent is fine.
         self.register_buffer('baked_k', None, persistent=False) 
         self.register_buffer('baked_v', None, persistent=False) 
 
     def bake_kv(self, k_tensor_list: list, v_tensor_list: list):
         if not k_tensor_list or not v_tensor_list:
+            # More robust way to remove buffer if it exists
             if hasattr(self, 'baked_k'): del self.baked_k
             if hasattr(self, 'baked_v'): del self.baked_v
             self.register_buffer('baked_k', None, persistent=False)
@@ -296,7 +301,8 @@ class QKVAttentionLegacy(nn.Module):
         concatenated_k = th.cat(k_tensor_list, dim=-1).detach().clone()
         concatenated_v = th.cat(v_tensor_list, dim=-1).detach().clone()
         
-        self.register_buffer('baked_k', concatenated_k, persistent=True) 
+        # Re-register buffer if it might have been deleted
+        self.register_buffer('baked_k', concatenated_k, persistent=True) # For bake_kv, these become part of model state
         self.register_buffer('baked_v', concatenated_v, persistent=True)
 
     def forward(self, qkv: th.Tensor, external_k: Optional[th.Tensor]=None, external_v: Optional[th.Tensor]=None,
@@ -304,21 +310,26 @@ class QKVAttentionLegacy(nn.Module):
                 is_ref_pass: Optional[th.Tensor] = None) -> th.Tensor:
         
         # Ensure flags are tensors and default to False if None
+        # This is important for ONNX graph construction where inputs are expected to be tensors.
         if is_ref_pass is None:
+            # Create tensor on the same device as qkv and with correct dtype
             is_ref_pass = torch.tensor(False, device=qkv.device, dtype=torch.bool)
-        elif not isinstance(is_ref_pass, torch.Tensor): # Convert if bool
+        elif not isinstance(is_ref_pass, torch.Tensor): # Convert if Python bool
              is_ref_pass = torch.tensor(is_ref_pass, device=qkv.device, dtype=torch.bool)
+        # Ensure the tensor is scalar-like for ONNX If op: shape [] or [1]
+        if is_ref_pass.ndim > 0 and is_ref_pass.numel() == 1: is_ref_pass = is_ref_pass.squeeze()
 
 
         if use_reference_exclusive_path is None:
             use_reference_exclusive_path = torch.tensor(False, device=qkv.device, dtype=torch.bool)
-        elif not isinstance(use_reference_exclusive_path, torch.Tensor): # Convert if bool
+        elif not isinstance(use_reference_exclusive_path, torch.Tensor): # Convert if Python bool
             use_reference_exclusive_path = torch.tensor(use_reference_exclusive_path, device=qkv.device, dtype=torch.bool)
+        if use_reference_exclusive_path.ndim > 0 and use_reference_exclusive_path.numel() == 1: use_reference_exclusive_path = use_reference_exclusive_path.squeeze()
 
 
         actual_batch_size, width, length = qkv.shape
-        # This assertion must use self.n_heads which is Final.
-        if not (width % (3 * self.n_heads) == 0):
+        # self.n_heads is a Final int, so this division should be constant-foldable for TorchScript/ONNX
+        if not (width % (3 * self.n_heads) == 0): # Check divisibility
              raise ValueError(f"QKVAttentionLegacy: width {width} not divisible by {3 * self.n_heads} for n_heads {self.n_heads}")
         ch_per_head = width // (3 * self.n_heads)
         
@@ -326,67 +337,98 @@ class QKVAttentionLegacy(nn.Module):
             actual_batch_size * self.n_heads, ch_per_head * 3, length
         ).split(ch_per_head, dim=1)
         
-        scale = 1 / math.sqrt(math.sqrt(ch_per_head)) # Python float is fine for scale
+        # Standard attention scaling factor
+        scale_factor = ch_per_head ** -0.5
+
+        # Ensure is_ref_pass is used in graph to prevent pruning if it only controls an If node
+        # Adding 0.0 doesn't change value but makes it part of data flow.
+        # Applied to q_input as it's always computed.
+        q_input = q_input + 0.0 * is_ref_pass.float() 
 
         final_k, final_v = k_input_from_latent, v_input_from_latent # Default to self-attention
 
-        # Branch for is_ref_pass (K/V generation) - This branch is NOT taken for ONNX export of denoising UNet
-        # It's primarily for PyTorch training/ K/V extraction scripts.
-        # For ONNX export, is_ref_pass will be torch.tensor(False).
-        # We need to be careful if TorchScript tries to trace this due to Optional[Tensor].
-        # Using `if is_ref_pass == torch.tensor(True, ...)` for explicit comparison.
-        # For ONNX `If` node generation, use the tensor directly in the `if` condition.
-        # Add a trivial operation to ensure the input tensor is used in the graph to prevent pruning.
-        q_input = q_input + 0.0 * is_ref_pass.float() # Ensure is_ref_pass is used
-
-        if is_ref_pass: # Direct use of scalar boolean tensor for ONNX If op
+        # This branch is for PyTorch-side K/V generation (e.g., during training or extract_kv_tensors.py)
+        # For ONNX export of the denoising UNet, is_ref_pass will be False.
+        if is_ref_pass: # Tensor directly used in conditional
             if hasattr(cache_kv, 'mode') and cache_kv.mode == 'save':
+                # Detach and clone to prevent gradients from flowing back and to store a copy
                 k_to_cache = k_input_from_latent.detach().clone()
                 v_to_cache = v_input_from_latent.detach().clone()
+                # Ensure lists exist for the module ID
                 if id(self) not in cache_kv.k: cache_kv.k[id(self)] = []
                 if id(self) not in cache_kv.v: cache_kv.v[id(self)] = []
                 cache_kv.k[id(self)].append(k_to_cache)
                 cache_kv.v[id(self)].append(v_to_cache)
-            # For 'save' pass (K/V generation), final_k and final_v remain k_input_from_latent, v_input_from_latent (self-attention on ref)
-        else: # Denoising pass (is_ref_pass is False)
-            q_input = q_input + 0.0 * use_reference_exclusive_path.float()
-            has_reference_kv_available = False
+            # For K/V generation pass, attention is always self-attention on the reference latents.
+            # final_k and final_v remain k_input_from_latent, v_input_from_latent.
+        else: # This is the denoising pass (is_ref_pass is False)
+            # Ensure use_reference_exclusive_path is used in graph
+            q_input = q_input + 0.0 * use_reference_exclusive_path.float() 
+
+            has_reference_kv_available = False # Python bool, control flow determined by tensor inputs later
             ref_k_to_use, ref_v_to_use = None, None
 
+            # Check for external K/V first (mode: unet_with_external_kv_inputs)
             if external_k is not None and external_v is not None:
-                # external_k/v are now (B, H, C_h, L_ref)
                 has_reference_kv_available = True
-                # Reshape to (B*H, C_h, L_ref) to match q_input's head dimension
-                ref_k_to_use = external_k.reshape(actual_batch_size * self.n_heads, ch_per_head, -1).to(q_input.device)
-                ref_v_to_use = external_v.reshape(actual_batch_size * self.n_heads, ch_per_head, -1).to(q_input.device)
+                # external_k/v shape: (B, H, C_h, L_ref)
+                # Reshape to (B*H, C_h, L_ref) for bmm compatibility
+                ref_k_to_use = external_k.reshape(actual_batch_size * self.n_heads, ch_per_head, -1)
+                ref_v_to_use = external_v.reshape(actual_batch_size * self.n_heads, ch_per_head, -1)
+                # Ensure device placement if not already correct (should be handled by ONNX RT)
+                # ref_k_to_use = ref_k_to_use.to(q_input.device)
+                # ref_v_to_use = ref_v_to_use.to(q_input.device)
 
+            # Fallback to baked K/V if external are not provided (mode: bake_kv)
+            # This branch should ideally not be hit if external_k/v are correctly provided for 'unet_with_external_kv_inputs'
             elif self.baked_k is not None and self.baked_v is not None:
-                # Baked K/V are (H, C_h, L_ref). They still need repeating if used.
-                # This path is not taken for 'unet_with_external_kv_inputs' mode.
                 has_reference_kv_available = True
-                # This repeat is okay if baked_k path is NOT dynamic batch for 'x'
-                ref_k_to_use = self.baked_k.repeat(actual_batch_size, 1, 1).to(q_input.device)
-                ref_v_to_use = self.baked_v.repeat(actual_batch_size, 1, 1).to(q_input.device)
+                # baked_k/v shape: (H, C_h, L_ref_baked)
+                # Repeat for batch: (B*H, C_h, L_ref_baked)
+                # Note: actual_batch_size here is dynamic for ONNX.
+                # This repeat operation might be tricky if baked_k/v are ONNX constants and actual_batch_size is dynamic.
+                # However, for 'unet_with_external_kv_inputs', this path should not be active.
+                ref_k_to_use = self.baked_k.repeat(actual_batch_size, 1, 1) # .to(q_input.device)
+                ref_v_to_use = self.baked_v.repeat(actual_batch_size, 1, 1) # .to(q_input.device)
 
 
-            if has_reference_kv_available:
-                if use_reference_exclusive_path: # Direct use of scalar boolean tensor
+            if has_reference_kv_available: # Python bool, but subsequent ops depend on tensors
+                # Conditional selection based on use_reference_exclusive_path tensor
+                # This will create ONNX 'If' operator if use_reference_exclusive_path is a graph input
+                if use_reference_exclusive_path:
                     final_k, final_v = ref_k_to_use, ref_v_to_use
                 else:
-                    final_k = th.cat([k_input_from_latent, ref_k_to_use], dim=-1)
-                    final_v = th.cat([v_input_from_latent, ref_v_to_use], dim=-1)
-            # Else: no ref K/V, final_k/v remain k_input_from_latent/v_input_from_latent (self-attention)
+                    # Ensure ref_k_to_use and ref_v_to_use are not None before cat
+                    if ref_k_to_use is not None and ref_v_to_use is not None:
+                        final_k = th.cat([k_input_from_latent, ref_k_to_use], dim=-1)
+                        final_v = th.cat([v_input_from_latent, ref_v_to_use], dim=-1)
+                    # else: they remain k_input_from_latent, v_input_from_latent (handled by has_reference_kv_available=False case implicitly)
+            # Else (no reference K/V available): final_k, final_v remain k_input_from_latent, v_input_from_latent (self-attention)
         
-        weight = th.einsum(
-            "bct,bcs->bts", q_input * scale, final_k * scale
-        ) # q_input always from current x
+        # QK^T computation using bmm
+        # q_input shape: (B*H, C_h, L_q)
+        # final_k shape: (B*H, C_h, L_kv)
+        # permute q_input for bmm: (B*H, L_q, C_h)
+        q_permuted = q_input.permute(0, 2, 1)
+        weight = th.bmm(q_permuted, final_k)
+        
+        # Apply scaling factor
+        weight = weight * scale_factor # scale_factor is ch_per_head**-0.5
+        
         weight = th.softmax(weight.float(), dim=-1).type(weight.dtype) 
-        a = th.einsum("bts,bcs->bct", weight, final_v)
+        
+        # Score * V computation using bmm
+        # final_v shape: (B*H, C_h, L_kv)
+        # weight shape: (B*H, L_q, L_kv)
+        # permute weight for bmm: (B*H, L_kv, L_q)
+        # result a shape: (B*H, C_h, L_q)
+        a = th.bmm(final_v, weight.permute(0, 2, 1))
         
         return a.reshape(actual_batch_size, -1, length)
 
     @staticmethod
     def count_flops(model, _x, y): # pragma: no cover
+        # This is a static analysis helper, not part of runtime
         return count_flops_attn(model, _x, y)
 
 class QKVAttention(nn.Module):
