@@ -217,7 +217,11 @@ class SiLU(nn.Module):
 
 
 class GroupNorm32(nn.GroupNorm):
+    _onnx_no_fp32_cast: bool = False
+
     def forward(self, x):
+        if self._onnx_no_fp32_cast:
+            return super().forward(x)
         return super().forward(x.float()).type(x.dtype)
 
 def conv_nd(dims, *args, **kwargs):

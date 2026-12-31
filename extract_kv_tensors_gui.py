@@ -1,6 +1,7 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk, ImageOps, ImageDraw
+from contextlib import nullcontext
 import os
 import threading
 import sys
@@ -122,21 +123,27 @@ def extract_kv_core(gui_args, log_callback):
             log_callback("Error: UNetModel.in_channels is None.")
             return
 
-        for i, ref_tensor in enumerate(processed_ref_tensors):
-            log_callback(f"  Extracting K/V from ref image {i+1}/{len(processed_ref_tensors)}...")
-            with torch.no_grad():
-                latent_unscaled = model.encode_first_stage(ref_tensor)
-                latent_for_unet = latent_unscaled
-                
-                pad_ch = unet_model.in_channels - latent_for_unet.shape[1]
-                if pad_ch < 0:
-                    log_callback(f"Error: Ref latent channels > UNet input channels")
-                    return
-                elif pad_ch > 0:
-                    latent_for_unet = F.pad(latent_for_unet, (0,0,0,0,0,pad_ch))
-                
-                is_ref_t = torch.tensor(True, device='cpu', dtype=torch.bool)
-                _ = unet_model(latent_for_unet, dummy_timesteps, context=None, is_ref=is_ref_t)
+        ema_ctx = (
+            model.ema_scope("GUI KV Extraction")
+            if getattr(gui_args, "use_ema", True) and getattr(model, "use_ema", False)
+            else nullcontext()
+        )
+        with ema_ctx:
+            for i, ref_tensor in enumerate(processed_ref_tensors):
+                log_callback(f"  Extracting K/V from ref image {i+1}/{len(processed_ref_tensors)}...")
+                with torch.no_grad():
+                    latent_unscaled = model.encode_first_stage(ref_tensor)
+                    latent_for_unet = latent_unscaled
+                    
+                    pad_ch = unet_model.in_channels - latent_for_unet.shape[1]
+                    if pad_ch < 0:
+                        log_callback(f"Error: Ref latent channels > UNet input channels")
+                        return
+                    elif pad_ch > 0:
+                        latent_for_unet = F.pad(latent_for_unet, (0,0,0,0,0,pad_ch))
+                    
+                    is_ref_t = torch.tensor(True, device='cpu', dtype=torch.bool)
+                    _ = unet_model(latent_for_unet, dummy_timesteps, context=None, is_ref=is_ref_t)
         
         extracted_kv = {}
         num_refs = len(processed_ref_tensors)
