@@ -7,6 +7,7 @@
 #    *   Saves these K/V tensors into a dictionary (e.g., `{ "module_name_for_qkvattentionlegacy1": {"k": tensor, "v": tensor}, ... }`) to a `.pt` file.
 
 import argparse
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import random
@@ -63,6 +64,8 @@ def extract_kv(args):
     model.eval()
     model = model.cpu()
 
+    use_ema = getattr(args, "use_ema", True)
+    ema_ctx = model.ema_scope("KV Extraction") if (use_ema and getattr(model, "use_ema", False)) else nullcontext()
     unet_model: UNetModel = model.model.diffusion_model # This is the UNetModel instance
 
     ref_folder = Path(args.ref_images_folder)
@@ -95,35 +98,36 @@ def extract_kv(args):
         pass
 
 
-    for i, ref_norm_single in enumerate(real_refs_norm_list):
-        print(f"  Processing reference image {i+1}/{len(real_refs_norm_list)} ({all_ref_paths[i].name})...")
-        with torch.no_grad():
-            # The LatentDiffusion model's get_input handles VAE encoding and scaling.
-            # We need the latent that would be fed to the UNet as a condition.
-            # For `is_ref=True`, the UNet's `x` input *is* the reference latent.
-            # This reference latent comes from `model.encode_first_stage(ref_norm_single)`
-            # and then might need padding to match `unet_model.in_channels`.
+    with ema_ctx:
+        for i, ref_norm_single in enumerate(real_refs_norm_list):
+            print(f"  Processing reference image {i+1}/{len(real_refs_norm_list)} ({all_ref_paths[i].name})...")
+            with torch.no_grad():
+                # The LatentDiffusion model's get_input handles VAE encoding and scaling.
+                # We need the latent that would be fed to the UNet as a condition.
+                # For `is_ref=True`, the UNet's `x` input *is* the reference latent.
+                # This reference latent comes from `model.encode_first_stage(ref_norm_single)`
+                # and then might need padding to match `unet_model.in_channels`.
 
-            c_ref_latent_unscaled = model.encode_first_stage(ref_norm_single) # [1, vae_z_channels, H/8, W/8]
+                c_ref_latent_unscaled = model.encode_first_stage(ref_norm_single) # [1, vae_z_channels, H/8, W/8]
 
-            # The UNetModel's `x` input during `is_ref=True` pass needs to match `unet_model.in_channels`.
-            # The `LatentDiffusion.apply_model` normally prepares this.
-            # For direct call:
-            ref_latent_for_unet = c_ref_latent_unscaled
-            
-            # Check if unet_in_channels is available
-            if unet_model.in_channels is None:
-                raise ValueError("UNetModel.in_channels is None. Cannot determine padding for reference latent.")
+                # The UNetModel's `x` input during `is_ref=True` pass needs to match `unet_model.in_channels`.
+                # The `LatentDiffusion.apply_model` normally prepares this.
+                # For direct call:
+                ref_latent_for_unet = c_ref_latent_unscaled
+                
+                # Check if unet_in_channels is available
+                if unet_model.in_channels is None:
+                    raise ValueError("UNetModel.in_channels is None. Cannot determine padding for reference latent.")
 
-            pad_channels = unet_model.in_channels - ref_latent_for_unet.shape[1]
-            if pad_channels < 0:
-                 raise ValueError(f"Ref latent channel {ref_latent_for_unet.shape[1]} > UNet input channels {unet_model.in_channels}")
-            elif pad_channels > 0:
-                ref_latent_for_unet = F.pad(ref_latent_for_unet, (0,0,0,0,0,pad_channels), mode='constant', value=0)
+                pad_channels = unet_model.in_channels - ref_latent_for_unet.shape[1]
+                if pad_channels < 0:
+                     raise ValueError(f"Ref latent channel {ref_latent_for_unet.shape[1]} > UNet input channels {unet_model.in_channels}")
+                elif pad_channels > 0:
+                    ref_latent_for_unet = F.pad(ref_latent_for_unet, (0,0,0,0,0,pad_channels), mode='constant', value=0)
 
-            # Run through UNet with is_ref=True to populate cache_kv
-            # The UNetModel.forward will set is_ref_pass=True for QKVAttentionLegacy
-            _ = unet_model(ref_latent_for_unet, dummy_timesteps_for_ref, context=None, is_ref=True) 
+                # Run through UNet with is_ref=True to populate cache_kv
+                # The UNetModel.forward will set is_ref_pass=True for QKVAttentionLegacy
+                _ = unet_model(ref_latent_for_unet, dummy_timesteps_for_ref, context=None, is_ref=True) 
     
     extracted_kv_map = {}
     AVERAGE_REFS = args.average_refs # Use arg for averaging
@@ -192,6 +196,8 @@ if __name__ == "__main__":
     parser.add_argument('--output_kv_file', type=str, required=True, help="Path to save the .pt file with K/V tensors and metadata.")
     parser.add_argument('--reference_kv_scale_factor', type=float, default=1.0, help="Factor to scale K,V from references. For 'max focus', set this high or use exclusive path during inference.")
     parser.add_argument('--average_refs', action='store_true', help="If multiple reference images, average their K/V. Otherwise, concatenate K/V if not averaging.")
+    parser.add_argument('--no_ema', dest='use_ema', action='store_false', help="Disable EMA weights (default uses EMA weights matching official inference).")
+    parser.set_defaults(use_ema=True)
     
     cli_args = parser.parse_args()
 

@@ -1,4 +1,6 @@
 import argparse
+from contextlib import nullcontext
+import math
 import os
 from pathlib import Path
 import random
@@ -6,7 +8,8 @@ import traceback
 
 import torch
 import torch.nn.functional as F
-from ldm.modules.diffusionmodules.openaimodel import QKVAttentionLegacy #, UNetModel # UNetModel for type hint
+from ldm.modules.diffusionmodules.openaimodel import AttentionBlock, QKVAttentionLegacy
+from ldm.modules.diffusionmodules.util import GroupNorm32
 from omegaconf import OmegaConf
 from PIL import Image
 import numpy as np
@@ -16,11 +19,11 @@ from ldm.util import instantiate_from_config
 from ldm.models.diffusion.ddpm import LatentDiffusion #, DiffusionWrapper
 from ldm.models.autoencoder import VQModelInterface
 import ldm.cache_kv as cache_kv_module
+from onnx_postprocess import finalize_onnx_model
 
 import onnx
 from onnx import numpy_helper
 from onnx import helper, checker # Ensure checker is imported
-from onnx.tools import net_drawer
 
 # --- Helper Functions (remains the same) ---
 # ...
@@ -48,19 +51,62 @@ class VAEEncoderONNXWrapper(torch.nn.Module):
         return h
 
 class VAEDecoderONNXWrapper(torch.nn.Module):
-    def __init__(self, first_stage_model: VQModelInterface, scale_factor: float):
+    def __init__(
+        self,
+        first_stage_model: VQModelInterface,
+        scale_factor: float,
+        include_vq_quantize: bool = False,
+    ):
         super().__init__()
         self.first_stage_model = first_stage_model
+        self.include_vq_quantize = bool(include_vq_quantize)
         if isinstance(scale_factor, torch.Tensor):
             self.scale_factor = scale_factor.float().item() if scale_factor.numel() == 1 else scale_factor.float()
         else:
             self.scale_factor = float(scale_factor)
 
     def forward(self, scaled_latent: torch.Tensor) -> torch.Tensor:
-        z_unscaled = scaled_latent / self.scale_factor
+        if isinstance(self.scale_factor, float) and self.scale_factor == 1.0:
+            z_unscaled = scaled_latent
+        else:
+            z_unscaled = scaled_latent / self.scale_factor
+        if self.include_vq_quantize:
+            z_unscaled, _, _ = self.first_stage_model.quantize(z_unscaled)
         quant_after_post_quant_conv = self.first_stage_model.post_quant_conv(z_unscaled)
         reconstruction = self.first_stage_model.decoder(quant_after_post_quant_conv)
         return reconstruction
+
+
+class UNetONNXWrapperCleanExternalKV(torch.nn.Module):
+    """Clean external-KV UNet wrapper without unused bool flag inputs."""
+
+    def __init__(self, unet_model: torch.nn.Module, qkv_layers_info_sorted: list):
+        super().__init__()
+        self.unet_model = unet_model
+        self.qkv_layer_names_sorted = [info[0] for info in qkv_layers_info_sorted]
+
+    def forward(
+        self,
+        x_unet_input: torch.Tensor,
+        timesteps: torch.Tensor,
+        *kv_inputs_tuple: torch.Tensor,
+    ) -> torch.Tensor:
+        external_kv_map_for_unet = {}
+        for i, layer_name in enumerate(self.qkv_layer_names_sorted):
+            if i * 2 + 1 < len(kv_inputs_tuple):
+                external_kv_map_for_unet[layer_name] = {
+                    "k": kv_inputs_tuple[i * 2],
+                    "v": kv_inputs_tuple[i * 2 + 1],
+                }
+        return self.unet_model(
+            x_unet_input,
+            timesteps,
+            context=None,
+            y=None,
+            is_ref=False,
+            external_kv_map=external_kv_map_for_unet,
+            use_reference_exclusive_path_globally=False,
+        )
 
 class UNetONNXWrapperWithExternalKV(torch.nn.Module):
     def __init__(self, unet_model: torch.nn.Module, qkv_layers_info_sorted: list):
@@ -242,7 +288,8 @@ def verify_external_kv_inputs_in_onnx(onnx_unet_path: str, expected_qkv_layers_i
             print("SUCCESS: ONNX input 'use_reference_exclusive_path_globally_input' was found.")
 
 
-    for layer_name, _, _ in expected_qkv_layers_info:
+    for layer_info in expected_qkv_layers_info:
+        layer_name = layer_info[0]
         k_input_name = f"{layer_name.replace('.', '_')}_k_ext"
         v_input_name = f"{layer_name.replace('.', '_')}_v_ext"
         if k_input_name not in graph_input_names: print(f"ERROR: Expected K input '{k_input_name}' not found in ONNX graph."); all_expected_inputs_found = False
@@ -281,11 +328,28 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     model.eval()
     model = model.cpu()
 
+    use_ema = getattr(args, "use_ema", True)
+    ema_ctx = (
+        model.ema_scope("ONNX Export")
+        if (use_ema and getattr(model, "use_ema", False))
+        else nullcontext()
+    )
+    export_opset = min(int(args.opset_version), 20)
+    fuse_groupnorm = bool(getattr(args, "fuse_groupnorm", True)) and int(args.opset_version) >= 21
+    static_spatial = bool(getattr(args, "static_spatial", True))
+
     unet_model_to_export_and_verify = model.model.diffusion_model
 
     vae: VQModelInterface = model.first_stage_model
     scale_factor_val = model.scale_factor
     print(f"Using VAE from first_stage_model and scale_factor: {scale_factor_val}")
+    print(
+        f"Export settings: use_ema={use_ema}, opset={args.opset_version} "
+        f"(torch_export={export_opset}, fuse_groupnorm={fuse_groupnorm}), "
+        f"static_spatial={static_spatial}, "
+        f"include_vq_quantize={getattr(args, 'include_vq_quantize', False)}, "
+        f"drop_unused_flag_inputs={getattr(args, 'drop_unused_flag_inputs', True)}"
+    )
     
     print("\n--- Exporting VAE Encoder ---")
     image_h_orig = model_config_full.model.params.first_stage_config.params.ddconfig.resolution
@@ -297,14 +361,39 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     vae_encoder_wrapper = VAEEncoderONNXWrapper(vae).eval().cpu()
     output_encoder_path = Path(args.output_path_vae_encoder)
     output_encoder_path.parent.mkdir(parents=True, exist_ok=True)
-    dynamic_axes_encoder = {
-        'image_input': {0: 'batch_size', 2: 'height', 3: 'width'},
-        'latent_pre_quant_unscaled': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'}
-    } if args.dynamic_batch else {'image_input': {2: 'height', 3: 'width'}, 'latent_pre_quant_unscaled': {2: 'latent_height', 3: 'latent_width'}}
+    if static_spatial and not args.dynamic_batch:
+        dynamic_axes_encoder = None
+    elif static_spatial and args.dynamic_batch:
+        dynamic_axes_encoder = {
+            'image_input': {0: 'batch_size'},
+            'latent_pre_quant_unscaled': {0: 'batch_size'},
+        }
+    elif args.dynamic_batch:
+        dynamic_axes_encoder = {
+            'image_input': {0: 'batch_size', 2: 'height', 3: 'width'},
+            'latent_pre_quant_unscaled': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
+        }
+    else:
+        dynamic_axes_encoder = {
+            'image_input': {2: 'height', 3: 'width'},
+            'latent_pre_quant_unscaled': {2: 'latent_height', 3: 'latent_width'},
+        }
     if not output_encoder_path.exists() or args.overwrite_existing:
         try:
-            torch.onnx.export(vae_encoder_wrapper, dummy_image_input_encoder, str(output_encoder_path), export_params=True, opset_version=args.opset_version, do_constant_folding=True, input_names=['image_input'], output_names=['latent_pre_quant_unscaled'], dynamic_axes=dynamic_axes_encoder)
-            print(f"VAE Encoder ONNX export successful: {output_encoder_path}")
+            torch.onnx.export(
+                vae_encoder_wrapper,
+                dummy_image_input_encoder,
+                str(output_encoder_path),
+                export_params=True,
+                opset_version=export_opset,
+                do_constant_folding=True,
+                input_names=['image_input'],
+                output_names=['latent_pre_quant_unscaled'],
+                dynamic_axes=dynamic_axes_encoder,
+                dynamo=False,
+            )
+            stats = finalize_onnx_model(str(output_encoder_path), fuse_groupnorm=fuse_groupnorm)
+            print(f"VAE Encoder ONNX export successful: {output_encoder_path} ({stats})")
         except Exception as e: print(f"VAE Encoder ONNX export FAILED: {e}"); traceback.print_exc()
     else: print(f"VAE Encoder ONNX already exists (skipping): {output_encoder_path}")
 
@@ -312,17 +401,46 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     latent_H_for_unet, latent_W_for_unet = args.image_size // 8, args.image_size // 8
     vae_z_channels = model_config_full.model.params.first_stage_config.params.ddconfig.z_channels
     dummy_scaled_latent_input_decoder = torch.randn(1, vae_z_channels, latent_H_for_unet, latent_W_for_unet).cpu()
-    vae_decoder_wrapper = VAEDecoderONNXWrapper(vae, scale_factor_val).eval().cpu()
+    vae_decoder_wrapper = VAEDecoderONNXWrapper(
+        vae,
+        scale_factor_val,
+        include_vq_quantize=getattr(args, "include_vq_quantize", False),
+    ).eval().cpu()
     output_decoder_path = Path(args.output_path_vae_decoder)
     output_decoder_path.parent.mkdir(parents=True, exist_ok=True)
-    dynamic_axes_decoder = {
-        'scaled_latent_input': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
-        'image_output': {0: 'batch_size', 2: 'output_height', 3: 'output_width'}
-    } if args.dynamic_batch else {'scaled_latent_input': {2: 'latent_height', 3: 'latent_width'},'image_output': {2: 'output_height', 3: 'output_width'}}
+    if static_spatial and not args.dynamic_batch:
+        dynamic_axes_decoder = None
+    elif static_spatial and args.dynamic_batch:
+        dynamic_axes_decoder = {
+            'scaled_latent_input': {0: 'batch_size'},
+            'image_output': {0: 'batch_size'},
+        }
+    elif args.dynamic_batch:
+        dynamic_axes_decoder = {
+            'scaled_latent_input': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
+            'image_output': {0: 'batch_size', 2: 'output_height', 3: 'output_width'},
+        }
+    else:
+        dynamic_axes_decoder = {
+            'scaled_latent_input': {2: 'latent_height', 3: 'latent_width'},
+            'image_output': {2: 'output_height', 3: 'output_width'},
+        }
     if not output_decoder_path.exists() or args.overwrite_existing:
         try:
-            torch.onnx.export(vae_decoder_wrapper, dummy_scaled_latent_input_decoder, str(output_decoder_path), export_params=True, opset_version=args.opset_version, do_constant_folding=True, input_names=['scaled_latent_input'], output_names=['image_output'], dynamic_axes=dynamic_axes_decoder)
-            print(f"VAE Decoder ONNX export successful: {output_decoder_path}")
+            torch.onnx.export(
+                vae_decoder_wrapper,
+                dummy_scaled_latent_input_decoder,
+                str(output_decoder_path),
+                export_params=True,
+                opset_version=export_opset,
+                do_constant_folding=True,
+                input_names=['scaled_latent_input'],
+                output_names=['image_output'],
+                dynamic_axes=dynamic_axes_decoder,
+                dynamo=False,
+            )
+            stats = finalize_onnx_model(str(output_decoder_path), fuse_groupnorm=fuse_groupnorm)
+            print(f"VAE Decoder ONNX export successful: {output_decoder_path} ({stats})")
         except Exception as e: print(f"VAE Decoder ONNX export FAILED: {e}"); traceback.print_exc()
     else: print(f"VAE Decoder ONNX already exists (skipping): {output_decoder_path}")
 
@@ -446,14 +564,16 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
     elif args.export_mode == "unet_with_external_kv_inputs":
         print("Export mode: unet_with_external_kv_inputs. Exporting UNet with explicit K/V tensor inputs.")
         do_constant_folding_unet = True
-        print("IMPORTANT: `do_constant_folding` for UNet export is set to False in this mode.")
+        drop_unused_flag_inputs = bool(getattr(args, "drop_unused_flag_inputs", True))
+        use_4d_attention = not bool(getattr(args, "legacy_3d_attention", False))
+        strip_gn_casts = not bool(getattr(args, "keep_gn_casts", False))
         print("Ensuring no stale baked K/V in the PyTorch model instance...")
         for name, module in unet_model_to_export_and_verify.named_modules():
             if isinstance(module, QKVAttentionLegacy):
-                module.bake_kv([], []) 
+                module.bake_kv([], [])
         if hasattr(cache_kv_module, 'clear_cache'): cache_kv_module.clear_cache()
         if hasattr(cache_kv_module, 'mode'): cache_kv_module.mode = None
-        
+
         print("Determining K/V shapes for ONNX graph inputs by a dummy reference pass...")
         qkv_layers_info_for_onnx = []
         dummy_ref_pil = Image.new("RGB", (args.image_size, args.image_size), color="cyan")
@@ -475,122 +595,88 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         for pt_name, pt_module in unet_model_to_export_and_verify.named_modules():
             if isinstance(pt_module, QKVAttentionLegacy):
                 if id(pt_module) in cache_kv_module.k and cache_kv_module.k[id(pt_module)]:
-                    k_sample = cache_kv_module.k[id(pt_module)][0] 
-                    num_h, ch_p_h, _ = k_sample.shape 
-                    qkv_layers_info_for_onnx.append((pt_name, num_h, ch_p_h))
+                    k_sample = cache_kv_module.k[id(pt_module)][0]
+                    num_h, ch_p_h, seq_len_single = k_sample.shape
+                    qkv_layers_info_for_onnx.append((pt_name, int(num_h), int(ch_p_h), int(seq_len_single)))
                 else:
                     print(f"Warning: QKVAttentionLegacy layer '{pt_name}' did not cache K tensor during dummy ref pass. Cannot determine shape for ONNX input.")
-        
-        qkv_layers_info_for_onnx.sort(key=lambda x: x[0]) 
+
+        qkv_layers_info_for_onnx.sort(key=lambda x: x[0])
         cache_kv_module.clear_cache()
         cache_kv_module.mode = None
-        
+
         if not qkv_layers_info_for_onnx:
             raise RuntimeError("No QKVAttentionLegacy layers found or no K/V shapes determined. Cannot export in 'unet_with_external_kv_inputs' mode.")
         print(f"Found {len(qkv_layers_info_for_onnx)} QKVAttentionLegacy layers for external K/V inputs.")
 
-        unet_onnx_wrapper = UNetONNXWrapperWithExternalKV(unet_model_to_export_and_verify, qkv_layers_info_for_onnx)
-
         unet_uses_context = False
-
         if getattr(unet_model_to_export_and_verify, 'context_dim', None) is not None:
-
             for module_unet in unet_model_to_export_and_verify.modules():
-
                 if type(module_unet).__name__ == 'SpatialTransformer':
                     unet_uses_context = True
                     break
-        
-        if unet_uses_context:
-            print("INFO: UNet appears to use context. Providing dummy context tensor for export.")
 
-            dummy_context_tensor = torch.randn(1, 1, 1, device='cpu')
-        else:
-            print("INFO: UNet does not appear to use context. 'context' input will be None for ONNX export.")
-            dummy_context_tensor = None
+        dummy_context_tensor = torch.randn(1, 1, 1, device='cpu') if unet_uses_context else None
+        dummy_y_tensor = torch.zeros(1, dtype=torch.long, device='cpu') if unet_model_to_export_and_verify.num_classes is not None else None
 
-        if unet_model_to_export_and_verify.num_classes is not None:
-            dummy_y_tensor = torch.zeros(1, dtype=torch.long, device='cpu') # Minimal dummy class labels
-            print("INFO: UNet is class-conditional. Providing dummy 'y' tensor for export.")
-        else:
-            dummy_y_tensor = None
-            print("INFO: UNet is NOT class-conditional. 'y' will be None for export.")
-
-        # Ensure dummy flag inputs are 1D tensors with shape [1] to match trtexec profile :1
-        dummy_is_ref_tensor = torch.tensor([False], dtype=torch.bool) 
-        dummy_exclusive_path_tensor = torch.tensor([False], dtype=torch.bool) 
-
-        # Define standard inputs and their potential dummy values
-        # Order matters for the UNetONNXWrapperWithExternalKV forward signature
-        _wrapper_std_inputs_ordered = [
-            ('x_noisy_plus_lq_latent', x_unet_input),
-            ('timesteps', dummy_timesteps),
-            ('context_placeholder', dummy_context_tensor), 
-            ('class_labels_placeholder', dummy_y_tensor),   
-            ('is_ref_flag_input', dummy_is_ref_tensor),
-            ('use_reference_exclusive_path_globally_input', dummy_exclusive_path_tensor)
-        ]
-
-        # Arguments for the Python call to the wrapper (must be dense, including None)
-        unet_args_for_export_trace_std_part = [dummy_val for _, dummy_val in _wrapper_std_inputs_ordered]
-
-        # Names for ONNX graph inputs: Sparse for standard part (only for non-None dummy tensors)
-        # because ONNX might optimize out None inputs even with do_constant_folding=False.
-        active_onnx_input_names_std_list = [name for name, dummy_val in _wrapper_std_inputs_ordered if dummy_val is not None]
-        
-        kv_name_start_idx = len(active_onnx_input_names_std_list) # Count of non-None standard inputs
-        
-        
+        dummy_trace_batch_size = 1
         dummy_kv_inputs_for_trace = []
-        
-        # final_unet_args_for_export_list should use these batched dummies
-        final_unet_args_for_export_list = list(unet_args_for_export_trace_std_part) + dummy_kv_inputs_for_trace
-        unet_args_for_export_trace = tuple(final_unet_args_for_export_list)
+        for _, num_h, ch_p_h, seq_len_single in qkv_layers_info_for_onnx:
+            dummy_k = torch.randn(dummy_trace_batch_size, num_h, ch_p_h, seq_len_single, device='cpu')
+            dummy_v = torch.randn(dummy_trace_batch_size, num_h, ch_p_h, seq_len_single, device='cpu')
+            dummy_kv_inputs_for_trace.extend([dummy_k, dummy_v])
 
-        # Corrected dummy K/V inputs creation:
-        dummy_trace_batch_size = 1 # As per your code, assuming x_unet_input is (1, C, H, W) for trace
-        dummy_ref_seq_len = (args.image_size // 8) ** 2
+        if drop_unused_flag_inputs and dummy_context_tensor is None and dummy_y_tensor is None:
+            unet_onnx_wrapper = UNetONNXWrapperCleanExternalKV(
+                unet_model_to_export_and_verify, qkv_layers_info_for_onnx
+            )
+            active_onnx_input_names_std_list = ['x_noisy_plus_lq_latent', 'timesteps']
+            unet_args_for_export_trace = tuple([x_unet_input, dummy_timesteps] + dummy_kv_inputs_for_trace)
+        else:
+            unet_onnx_wrapper = UNetONNXWrapperWithExternalKV(
+                unet_model_to_export_and_verify, qkv_layers_info_for_onnx
+            )
+            dummy_is_ref_tensor = torch.tensor([False], dtype=torch.bool)
+            dummy_exclusive_path_tensor = torch.tensor([False], dtype=torch.bool)
+            _wrapper_std_inputs_ordered = [
+                ('x_noisy_plus_lq_latent', x_unet_input),
+                ('timesteps', dummy_timesteps),
+                ('context_placeholder', dummy_context_tensor),
+                ('class_labels_placeholder', dummy_y_tensor),
+                ('is_ref_flag_input', dummy_is_ref_tensor),
+                ('use_reference_exclusive_path_globally_input', dummy_exclusive_path_tensor),
+            ]
+            active_onnx_input_names_std_list = [name for name, val in _wrapper_std_inputs_ordered if val is not None]
+            unet_args_for_export_trace = tuple(
+                [val for _, val in _wrapper_std_inputs_ordered] + dummy_kv_inputs_for_trace
+            )
 
-        # When creating unet_args_for_export_trace:
-
-        for _, num_h, ch_p_h in qkv_layers_info_for_onnx:
-            # Add batch dimension to dummy K/V inputs
-            dummy_k = torch.randn(dummy_trace_batch_size, num_h, ch_p_h, dummy_ref_seq_len, device='cpu')
-            dummy_v = torch.randn(dummy_trace_batch_size, num_h, ch_p_h, dummy_ref_seq_len, device='cpu')
-            dummy_kv_inputs_for_trace.extend([dummy_k, dummy_v]) # Append EACH K/V pair INSIDE the loop
-
-        # Arguments for the Python call to the wrapper
-        unet_args_for_export_trace_std_part = [dummy_val for _, dummy_val in _wrapper_std_inputs_ordered]
-        final_unet_args_for_export_list = list(unet_args_for_export_trace_std_part) + dummy_kv_inputs_for_trace
-        unet_args_for_export_trace = tuple(final_unet_args_for_export_list)
-
-        # Names for ONNX graph inputs
-        active_onnx_input_names_std_list = [name for name, dummy_val in _wrapper_std_inputs_ordered if dummy_val is not None]
-        onnx_input_names_trace = list(active_onnx_input_names_std_list) # Start with non-None standard names
-        for layer_name_str, _, _ in qkv_layers_info_for_onnx:
+        kv_name_start_idx = len(active_onnx_input_names_std_list)
+        onnx_input_names_trace = list(active_onnx_input_names_std_list)
+        for layer_name_str, _, _, _ in qkv_layers_info_for_onnx:
             clean_name = layer_name_str.replace('.', '_')
             onnx_input_names_trace.extend([f"{clean_name}_k_ext", f"{clean_name}_v_ext"])
-        
+
         model_to_export_final = unet_onnx_wrapper
     else: 
         # This branch is for "bake_kv" or "base_unet_no_kv"
+        drop_unused_flag_inputs = False
+        use_4d_attention = False
+        strip_gn_casts = not bool(getattr(args, "keep_gn_casts", False))
+        qkv_layers_info_for_onnx = []
+        kv_name_start_idx = 0
+        unet_uses_context = False
         model_to_export_final = unet_model_to_export_and_verify
 
-        # Determine dummy_context_tensor_base based on unet_uses_context (defined earlier)
         if unet_uses_context:
-            print("INFO: Base UNet appears to use context. Providing dummy context tensor for export.")
-            # Use the same dummy_context_tensor logic as for the wrapper, or a specific one if needed
             dummy_context_tensor_base = torch.randn(1, 1, 1, device='cpu')
         else:
-            print("INFO: Base UNet does not appear to use context. 'context' input will be None for ONNX export.")
             dummy_context_tensor_base = None
 
         if unet_model_to_export_and_verify.num_classes is not None:
             dummy_y_tensor_base = torch.zeros(1, dtype=torch.long, device='cpu')
-            print("INFO: Base UNet is class-conditional. Providing dummy 'y' tensor for export.")
         else:
             dummy_y_tensor_base = None
-            print("INFO: Base UNet is NOT class-conditional. 'y' will be None for export.")
         
         is_ref_tensor_false = torch.tensor(False, dtype=torch.bool, device='cpu')
         direct_unet_args_definitions = [
@@ -600,77 +686,76 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
             ('class_labels_placeholder', dummy_y_tensor_base),
             ('is_ref_flag_placeholder', is_ref_tensor_false)
         ]
-        # Arguments for Python call (dense, includes None)
-        unet_args_for_export_trace = tuple(val for _, val in direct_unet_args_definitions) 
-        # For do_constant_folding=True (default for these modes), ONNX might optimize None inputs.
-        # However, to be safe and consistent, let's provide all names. If an input is truly optimized out, ONNX export might ignore the extra name.
+        unet_args_for_export_trace = tuple(val for _, val in direct_unet_args_definitions)
         onnx_input_names_trace = [name for name, _ in direct_unet_args_definitions]
 
     output_unet_path = Path(args.output_path_unet)
     output_unet_path.parent.mkdir(parents=True, exist_ok=True)
-    # print(f"Exporting UNet to ONNX: {output_unet_path}") # Moved down
 
-    # Dynamic axes for UNet
-    dynamic_axes_unet = {
-        'x_noisy_plus_lq_latent': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
-        'timesteps': {0: 'batch_size'},
-        'unet_output': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'}
-    } if args.dynamic_batch else {
-        'x_noisy_plus_lq_latent': {2: 'latent_height', 3: 'latent_width'}, # No batch dim if not dynamic_batch
-        'timesteps': {}, # No batch dim here either if not dynamic_batch
-        'unet_output': {2: 'latent_height', 3: 'latent_width'} # No batch dim
-    }
+    # Dynamic axes for UNet: static 64x64 spatial dims by default; 3 shared KV symbols by resolution
+    if static_spatial and not args.dynamic_batch:
+        dynamic_axes_unet = {}
+    elif static_spatial and args.dynamic_batch:
+        dynamic_axes_unet = {
+            'x_noisy_plus_lq_latent': {0: 'batch_size'},
+            'timesteps': {0: 'batch_size'},
+            'unet_output': {0: 'batch_size'},
+        }
+    elif args.dynamic_batch:
+        dynamic_axes_unet = {
+            'x_noisy_plus_lq_latent': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
+            'timesteps': {0: 'batch_size'},
+            'unet_output': {0: 'batch_size', 2: 'latent_height', 3: 'latent_width'},
+        }
+    else:
+        dynamic_axes_unet = {
+            'x_noisy_plus_lq_latent': {2: 'latent_height', 3: 'latent_width'},
+            'timesteps': {},
+            'unet_output': {2: 'latent_height', 3: 'latent_width'},
+        }
 
-    if args.dynamic_batch:
-        for i, (layer_name_str, _, _) in enumerate(qkv_layers_info_for_onnx):
-            k_input_name = onnx_input_names_trace[kv_name_start_idx + i*2]
-            v_input_name = onnx_input_names_trace[kv_name_start_idx + i*2 + 1]
-            dynamic_axes_unet[k_input_name] = {0: 'batch_size', 3: f'k_seq_len_{i}'} # Add batch_size, dim 3 is seq_len
-            dynamic_axes_unet[v_input_name] = {0: 'batch_size', 3: f'v_seq_len_{i}'} # Add batch_size, dim 3 is seq_len
-    else: # If not dynamic batch, seq_len is still dynamic
-         for i, (layer_name_str, _, _) in enumerate(qkv_layers_info_for_onnx):
-            k_input_name = onnx_input_names_trace[kv_name_start_idx + i*2]
-            v_input_name = onnx_input_names_trace[kv_name_start_idx + i*2 + 1]
-            dynamic_axes_unet[k_input_name] = {3: f'k_seq_len_{i}'}
-            dynamic_axes_unet[v_input_name] = {3: f'v_seq_len_{i}'}
-
-    # Corrected dynamic axes for external K/V inputs:
     if args.export_mode == "unet_with_external_kv_inputs":
-        # kv_name_start_idx was calculated based on active_onnx_input_names_std_list
-        # Ensure onnx_input_names_trace is correctly populated before this point
-        start_idx_for_kv_in_onnx_names = len(active_onnx_input_names_std_list)
-
-        for i, (layer_name_str, _, _) in enumerate(qkv_layers_info_for_onnx):
-            # Ensure the index is within bounds of onnx_input_names_trace
-            k_input_name_idx = start_idx_for_kv_in_onnx_names + i * 2
-            v_input_name_idx = start_idx_for_kv_in_onnx_names + i * 2 + 1
-
-            if k_input_name_idx < len(onnx_input_names_trace) and v_input_name_idx < len(onnx_input_names_trace):
-                k_input_name_in_trace = onnx_input_names_trace[k_input_name_idx]
-                v_input_name_in_trace = onnx_input_names_trace[v_input_name_idx]
-
-                if args.dynamic_batch:
-                    dynamic_axes_unet[k_input_name_in_trace] = {0: 'batch_size', 3: f'k_seq_len_{i}'} # Dim 3 is seq_len
-                    dynamic_axes_unet[v_input_name_in_trace] = {0: 'batch_size', 3: f'v_seq_len_{i}'} # Dim 3 is seq_len
-                else:
-                    dynamic_axes_unet[k_input_name_in_trace] = {3: f'k_seq_len_{i}'} # Seq_len is dim 3
-                    dynamic_axes_unet[v_input_name_in_trace] = {3: f'v_seq_len_{i}'} # Seq_len is dim 3
+        for i, (_, _, _, seq_len_single) in enumerate(qkv_layers_info_for_onnx):
+            k_input_name = onnx_input_names_trace[kv_name_start_idx + i * 2]
+            v_input_name = onnx_input_names_trace[kv_name_start_idx + i * 2 + 1]
+            res = int(round(math.sqrt(seq_len_single)))
+            kv_sym = f"kv_len_{res}" if res * res == seq_len_single else f"kv_len_{seq_len_single}"
+            if args.dynamic_batch:
+                dynamic_axes_unet[k_input_name] = {0: 'batch_size', 3: kv_sym}
+                dynamic_axes_unet[v_input_name] = {0: 'batch_size', 3: kv_sym}
             else:
-                print(f"Warning: Index out of bounds for onnx_input_names_trace when setting K/V dynamic axes. This may indicate an issue in constructing onnx_input_names_trace.")
-    
+                dynamic_axes_unet[k_input_name] = {3: kv_sym}
+                dynamic_axes_unet[v_input_name] = {3: kv_sym}
+
     if not output_unet_path.exists() or args.overwrite_existing:
         try:
-            torch.onnx.export(
-                model_to_export_final, 
-                unet_args_for_export_trace, 
-                str(output_unet_path),
-                export_params=True, opset_version=args.opset_version, 
-                do_constant_folding=do_constant_folding_unet, # Use variable here
-                input_names=onnx_input_names_trace, 
-                output_names=['unet_output'],
-                dynamic_axes=dynamic_axes_unet
-            )
-            print(f"UNet ONNX export successful: {output_unet_path}")
+            with ema_ctx:
+                for m in unet_model_to_export_and_verify.modules():
+                    if isinstance(m, AttentionBlock):
+                        m._onnx_export_4d = use_4d_attention
+                    if isinstance(m, GroupNorm32):
+                        m._onnx_no_fp32_cast = strip_gn_casts
+                try:
+                    torch.onnx.export(
+                        model_to_export_final,
+                        unet_args_for_export_trace,
+                        str(output_unet_path),
+                        export_params=True,
+                        opset_version=export_opset,
+                        do_constant_folding=do_constant_folding_unet,
+                        input_names=onnx_input_names_trace,
+                        output_names=['unet_output'],
+                        dynamic_axes=dynamic_axes_unet or None,
+                        dynamo=False,
+                    )
+                finally:
+                    for m in unet_model_to_export_and_verify.modules():
+                        if isinstance(m, AttentionBlock):
+                            m._onnx_export_4d = False
+                        if isinstance(m, GroupNorm32):
+                            m._onnx_no_fp32_cast = False
+            stats = finalize_onnx_model(str(output_unet_path), fuse_groupnorm=fuse_groupnorm)
+            print(f"UNet ONNX export successful: {output_unet_path} ({stats})")
         except Exception as e:
             print(f"UNet ONNX export FAILED: {e}")
             import traceback
@@ -749,7 +834,11 @@ def export_all_ref_ldm_to_onnx(args: argparse.Namespace):
         print(f"--- End of Post-Export Sanity Checks for UNet ONNX ---")
 
     if args.export_mode == "unet_with_external_kv_inputs":
-        verify_external_kv_inputs_in_onnx(str(args.output_path_unet), qkv_layers_info_for_onnx, expect_exclusive_path_input=True)
+        verify_external_kv_inputs_in_onnx(
+            str(args.output_path_unet),
+            qkv_layers_info_for_onnx,
+            expect_exclusive_path_input=not drop_unused_flag_inputs,
+        )
     else: 
         print(f"\nVerifying ONNX UNet. Expecting {num_refs_for_verification} baked references in ONNX (for bake_kv mode).")
         verify_baked_kv_in_onnx(str(args.output_path_unet), num_refs_for_verification, unet_model_to_export_and_verify)
@@ -761,8 +850,16 @@ if __name__ == "__main__":
     parser.add_argument('--model_ckpt_path', type=str, required=True, help="Path to the ReF-LDM (UNet) model checkpoint.")
     parser.add_argument('--vae_ckpt_path', type=str, required=True, help="Path to the VQGAN (VAE/first_stage) checkpoint.")
     parser.add_argument('--image_size', type=int, default=512, help="Image size for processing (square images assumed).")
-    parser.add_argument('--opset_version', type=int, default=17, help="ONNX opset version.") # Changed to 17
+    parser.add_argument('--opset_version', type=int, default=20, help="ONNX opset version (default 20; use 21 with --fuse_groupnorm for native GroupNormalization).")
     parser.add_argument('--dynamic_batch', action='store_true', help="Enable dynamic axes for batch size.")
+    parser.add_argument('--dynamic_spatial', dest='static_spatial', action='store_false', help="Keep spatial H/W axes dynamic instead of static 512x512 / 64x64.")
+    parser.add_argument('--no_ema', dest='use_ema', action='store_false', help="Disable EMA weights (default exports trained EMA weights).")
+    parser.add_argument('--fuse_groupnorm', dest='fuse_groupnorm', action='store_true', help="Fuse decomposed GroupNorm into opset-21 GroupNormalization (slower on CUDA EP; opt-in).")
+    parser.add_argument('--keep_flag_inputs', dest='drop_unused_flag_inputs', action='store_false', help="Keep legacy unused bool flag inputs on UNet.")
+    parser.add_argument('--legacy_3d_attention', action='store_true', help="Use legacy 3D bmm/Conv1d attention instead of 4D SDPA + Conv2d.")
+    parser.add_argument('--keep_gn_casts', action='store_true', help="Keep redundant GroupNorm32 FP32 Cast pairs.")
+    parser.add_argument('--include_vq_quantize', action='store_true', help="Include VQGAN VectorQuantizer2 codebook quantization in VAE Decoder.")
+    parser.set_defaults(use_ema=True, fuse_groupnorm=False, static_spatial=True, drop_unused_flag_inputs=True)
     parser.add_argument('--output_path_vae_encoder', type=str, default='models_onnx/ref_ldm_vae_encoder.onnx')
     parser.add_argument('--output_path_vae_decoder', type=str, default='models_onnx/ref_ldm_vae_decoder.onnx')
     parser.add_argument('--output_path_unet', type=str, default='models_onnx/ref_ldm_unet_refs.onnx')

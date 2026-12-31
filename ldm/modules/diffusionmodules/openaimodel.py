@@ -481,11 +481,14 @@ class AttentionBlock(nn.Module):
             self.attention = QKVAttentionLegacy(self.num_heads) 
 
         self.proj_out = zero_module(conv_nd(1, channels, channels, 1))
+        self._onnx_export_4d = False
 
     def forward(self, x,
                 external_kv_for_attention: Optional[Dict[str, th.Tensor]] = None, # Renamed for clarity
                 use_reference_exclusive_path_for_attention: Optional[th.Tensor] = None, 
                 is_ref_pass_for_attention: Optional[th.Tensor] = None): 
+        if self._onnx_export_4d:
+            return self._forward_onnx_4d(x, external_kv_for_attention)
         
         # Default flags to False tensors if None
         if is_ref_pass_for_attention is None:
@@ -499,6 +502,38 @@ class AttentionBlock(nn.Module):
             use_reference_exclusive_path_for_attention = torch.tensor(use_reference_exclusive_path_for_attention, device=x.device, dtype=torch.bool)
             
         return checkpoint(self._forward, (x, external_kv_for_attention, use_reference_exclusive_path_for_attention, is_ref_pass_for_attention), self.parameters(), self.use_checkpoint)
+
+    def _forward_onnx_4d(self, x: th.Tensor, external_kv_for_attention: Optional[Dict[str, th.Tensor]]) -> th.Tensor:
+        """Clean 4D ONNX export path: 1x1 Conv2d + 4D pre-scaled SDPA (TRT / TRT-RTX FMHA-friendly)."""
+        b, c, h_sp, w_sp = x.shape
+        n_heads = int(self.num_heads)
+        head_dim = int(self.channels) // n_heads
+        length = int(h_sp) * int(w_sp)
+
+        norm_x = self.norm(x)
+        qkv = F.conv2d(norm_x, self.qkv.weight.unsqueeze(-1), self.qkv.bias)
+        # (B, H, 3*D, L_q) -> split q, k, v each (B, H, D, L_q)
+        q, k, v = qkv.reshape(b, n_heads, head_dim * 3, length).split(head_dim, dim=2)
+
+        ext_k = external_kv_for_attention.get("k") if external_kv_for_attention else None
+        ext_v = external_kv_for_attention.get("v") if external_kv_for_attention else None
+        if ext_k is not None and ext_v is not None:
+            final_k = th.cat([k, ext_k], dim=-1)
+            final_v = th.cat([v, ext_v], dim=-1)
+        else:
+            final_k = k
+            final_v = v
+
+        # Symmetric pre-scaling (head_dim**-0.25 on both Q and K) matches head_dim**-0.5
+        # while preventing FP16 overflow in Q @ K before Softmax.
+        scale = float(head_dim ** -0.25)
+        q_scaled = q.transpose(-2, -1) * scale       # (B, H, L_q, D)
+        k_scaled = final_k * scale                   # (B, H, D, L_kv)
+        attn = th.softmax(th.matmul(q_scaled, k_scaled), dim=-1)  # (B, H, L_q, L_kv)
+        v_t = final_v.transpose(-2, -1)              # (B, H, L_kv, D)
+        out = th.matmul(attn, v_t).transpose(-2, -1).reshape(b, int(self.channels), int(h_sp), int(w_sp))
+        out = F.conv2d(out, self.proj_out.weight.unsqueeze(-1), self.proj_out.bias)
+        return x + out
 
     def _forward(self, x, external_kv_for_attention: Optional[Dict[str, th.Tensor]],
                  use_reference_exclusive_path_for_attention: Optional[th.Tensor], 
